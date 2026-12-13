@@ -1,13 +1,23 @@
 //! Measurement workspace: curves first, import details and export on demand.
 mod acquisition;
 
-use crate::data::Channel;
+use crate::data::{Channel, Dataset};
 use crate::gui::{app::App, curve, state::LogLevel, worker::Output};
+use crate::io::export::{self, ExportOptions};
 use crate::report::fmt_num;
 use eframe::egui;
+use std::path::Path;
 use std::sync::Arc;
 
-const TIME_UNITS: [(&str, f64); 6] = [("s", 1.0), ("ms", 1e-3), ("µs", 1e-6), ("ns", 1e-9), ("min", 60.0), ("h", 3600.0)];
+const TIME_UNITS: [(&str, f64); 7] = [
+    ("s", 1.0),
+    ("ms", 1e-3),
+    ("µs", 1e-6),
+    ("ns", 1e-9),
+    ("min", 60.0),
+    ("h", 3600.0),
+    ("d", 86400.0),
+];
 
 pub fn show(ui: &mut egui::Ui, app: &mut App) {
     let Some(active) = app.state.active else {
@@ -21,7 +31,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             let ds = app.state.files[active].ds.clone();
             app.curve_cache.select_dataset(&ds);
             ui.horizontal(|ui| {
-                ui.heading(ds.source.file_name().unwrap_or_default().to_string_lossy());
+                ui.heading(app.state.files[active].path.file_name().unwrap_or_default().to_string_lossy());
                 ui.weak(format!("{} · {} {}", ds.format, ds.channels.len(), tr!("Kanäle", "channels")));
             });
             let p = &mut app.state.p;
@@ -74,7 +84,11 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             }
             ui.add_space(6.0);
             egui::CollapsingHeader::new(tr!("Kanäle und Dateiinformationen", "Channels and file information")).show(ui, |ui| {
-                ui.label(ds.source.display().to_string());
+                let path = &app.state.files[active].path;
+                ui.label(path.display().to_string());
+                if ds.source != *path && !ds.source.as_os_str().is_empty() {
+                    ui.weak(tr_fmt!("Ursprüngliche Quelle: {}", "Original source: {}", ds.source.display()));
+                }
                 if let Some(t) = &ds.trigger_time {
                     ui.label(format!("Trigger: {t}"));
                 }
@@ -125,7 +139,11 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(&mut cfg.time_column, None, tr!("Feste Abtastrate", "Fixed sample rate"));
                                 for (i, h) in table.headers.iter().enumerate() {
-                                    ui.selectable_value(&mut cfg.time_column, Some(i), h);
+                                    if ui.selectable_value(&mut cfg.time_column, Some(i), h).changed()
+                                        && let Some((_, factor)) = table.column_time_unit(i)
+                                    {
+                                        cfg.time_unit_seconds = factor;
+                                    }
                                 }
                             });
                         if cfg.time_column.is_some() {
@@ -279,7 +297,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
         });
 }
 
-fn export_controls(ui: &mut egui::Ui, app: &mut App, ds: &Arc<crate::data::Dataset>) {
+fn export_controls(ui: &mut egui::Ui, app: &mut App, ds: &Arc<Dataset>) {
     egui::CollapsingHeader::new(tr!("Messdaten exportieren", "Export measurement data"))
         .default_open(false)
         .show(ui, |ui| {
@@ -291,7 +309,7 @@ fn export_controls(ui: &mut egui::Ui, app: &mut App, ds: &Arc<crate::data::Datas
                 if ui
                     .checkbox(
                         &mut app.state.p.export_absolute_time,
-                        tr!("Absolute Zeitstempel (CSV)", "Absolute timestamps (CSV)"),
+                        tr!("Absolute Zeitstempel (CSV/TSV)", "Absolute timestamps (CSV/TSV)"),
                     )
                     .changed()
                     && app.state.p.export_absolute_time
@@ -299,7 +317,10 @@ fn export_controls(ui: &mut egui::Ui, app: &mut App, ds: &Arc<crate::data::Datas
                     app.state.p.export_zero_x = false;
                 }
                 if ui
-                    .checkbox(&mut app.state.p.export_zero_x, tr!("X bei null beginnen lassen", "Start X at zero"))
+                    .checkbox(
+                        &mut app.state.p.export_zero_x,
+                        tr!("X bei null beginnen lassen (CSV/TSV)", "Start X at zero (CSV/TSV)"),
+                    )
                     .changed()
                     && app.state.p.export_zero_x
                 {
@@ -336,18 +357,80 @@ fn export_controls(ui: &mut egui::Ui, app: &mut App, ds: &Arc<crate::data::Datas
                         } else {
                             vec![ds.clone()]
                         };
-                        let options = crate::io::export::ExportOptions {
+                        let sources: Vec<_> = app.state.files.iter().flat_map(|file| [file.path.clone(), file.ds.source.clone()]).collect();
+                        let options = ExportOptions {
                             delimiter: app.state.p.export_delimiter,
                             absolute_time: app.state.p.export_absolute_time,
                             zero_x_offset: app.state.p.export_zero_x,
                         };
                         app.spawn(tr!("Messdaten exportieren", "Export measurements"), move || {
-                            let combined = crate::io::export::combine_datasets(&files)?;
-                            crate::io::export::write_dataset(&combined, &path, &options)?;
+                            for source in sources {
+                                export::ensure_output_is_not_source(&source, &path)?;
+                            }
+                            export_measurements(&files, &path, &options)?;
                             Ok(Output::Exported(path))
                         });
                     }
                 }
             });
         });
+}
+
+fn export_measurements(files: &[Arc<Dataset>], path: &Path, options: &ExportOptions) -> anyhow::Result<()> {
+    match files {
+        [] => anyhow::bail!(tr!("Keine Datei geladen", "No file loaded")),
+        [file] => export::write_dataset(file, path, options),
+        _ => export::write_dataset(&export::combine_datasets(files)?, path, options),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_measurement_export_preserves_original_source_trigger_and_group_ids() {
+        let mut data = Dataset {
+            source: "original.raw".into(),
+            format: "IMC RAW".into(),
+            trigger_time: Some("2026-03-16T12:00:00Z".into()),
+            ..Default::default()
+        };
+        data.metadata.groups.insert(
+            42,
+            crate::data::GroupInfo {
+                name: "Sensor".into(),
+                ..Default::default()
+            },
+        );
+        data.channels.push(Channel {
+            name: "U".into(),
+            unit: "V".into(),
+            comment: String::new(),
+            values: vec![1.0, 3.0],
+            x: crate::data::XAxis::Uniform { dx: 0.1, x0: 0.0 },
+            x_is_time: true,
+            x_unit: "s".into(),
+            source_x_unit: "ms".into(),
+            metadata: crate::data::ChannelMetadata {
+                group: 42,
+                ..Default::default()
+            },
+        });
+        let data = Arc::new(data);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("export.json");
+        export_measurements(std::slice::from_ref(&data), &path, &ExportOptions::default()).unwrap();
+        let result = export::read_json(&path).unwrap();
+        assert_eq!(result.source, data.source);
+        assert_eq!(result.format, data.format);
+        assert_eq!(result.trigger_time, data.trigger_time);
+        assert_eq!(result.metadata.groups[&42].name, "Sensor");
+        assert_eq!(result.channels[0].metadata.group, 42);
+
+        export_measurements(&[data.clone(), data], &path, &ExportOptions::default()).unwrap();
+        let combined = export::read_json(&path).unwrap();
+        assert_eq!(combined.channels.len(), 2);
+        assert_ne!(combined.channels[0].name, combined.channels[1].name);
+    }
 }

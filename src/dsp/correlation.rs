@@ -33,6 +33,9 @@ pub fn xcorr(x: &[f64], y: &[f64]) -> (Vec<i64>, Vec<f64>) {
 
 /// Normierte Autokorrelation (Lag ≥ 0), Mittelwert entfernt.
 pub fn autocorr(x: &[f64]) -> Vec<f64> {
+    if x.is_empty() {
+        return Vec::new();
+    }
     let xc = super::detrend_constant(x);
     let (lags, r) = xcorr(&xc, &xc);
     let zero = lags.iter().position(|&l| l == 0).unwrap_or(0);
@@ -43,6 +46,12 @@ pub fn autocorr(x: &[f64]) -> Vec<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn autocorrelation_handles_empty_and_constant_samples() {
+        assert!(autocorr(&[]).is_empty());
+        assert_eq!(autocorr(&[0.1; 100]), vec![0.0; 100]);
+    }
 
     #[test]
     fn matches_direct_definition() {

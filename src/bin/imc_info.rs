@@ -220,8 +220,9 @@ impl Inspection {
             export::validate_dataset(&dataset)?;
             Ok((dataset, channels))
         }) {
-            Ok((dataset, channels)) => {
+            Ok((mut dataset, channels)) => {
                 if options.quality {
+                    dataset.source.clone_from(&report.source);
                     report.quality = Some(acquisition::inspect(&dataset));
                 }
                 report.channels = dataset

@@ -45,31 +45,95 @@ impl RawTable {
         self.columns.iter().map(|c| c.len()).max().unwrap_or(0)
     }
 
+    /// Für automatisierte Prüfungen muss die Zeitachse ausdrücklich benannt,
+    /// vollständig und eindeutig sein. Mehrere exportierte X-Spalten sind
+    /// nur dann austauschbar, wenn sie in Sekunden dasselbe Raster beschreiben.
+    pub fn declared_time_config(&self) -> Option<TableConfig> {
+        let cfg = self.suggest_config();
+        let index = cfg.time_column?;
+        if !units::looks_like_time_header(&self.headers[index]) {
+            return None;
+        }
+        let (_, factor) = self.column_time_unit(index)?;
+        let time = &self.columns[index];
+        if time.len() != self.n_rows() || !time.iter().all(|t| (t * factor).is_finite()) {
+            return None;
+        }
+        for (i, header) in self.headers.iter().enumerate() {
+            if i == index || !units::looks_like_time_header(header) {
+                continue;
+            }
+            if let Some((_, scale)) = self.column_time_unit(i)
+                && !time.iter().map(|t| t * factor).eq(self.columns[i].iter().map(|t| t * scale))
+            {
+                return None;
+            }
+        }
+        Some(cfg)
+    }
+
     /// Schlägt eine sinnvolle Konfiguration vor: Zeit-Spalte anhand des Kopfes bzw.
     /// streng monoton steigender erster Spalte, Zeiteinheit aus dem Kopf.
     pub fn suggest_config(&self) -> TableConfig {
         let mut cfg = TableConfig::default();
-        let candidate = self
-            .headers
-            .iter()
-            .position(|h| units::looks_like_time_header(h))
-            .or_else(|| (self.columns.len() > 1 && is_strictly_increasing(&self.columns[0])).then_some(0));
-        if let Some(idx) = candidate
-            && is_strictly_increasing(&self.columns[idx])
-        {
-            cfg.time_column = Some(idx);
-            let unit_hint = units::detect_time_unit_in_header(&self.headers[idx])
-                .map(|(_, f)| f)
-                .or_else(|| units::time_unit_to_seconds(&self.units[idx]));
-            cfg.time_unit_seconds = unit_hint.unwrap_or(1.0);
+        if self.columns.len() < 2 || self.headers.len() != self.columns.len() || self.units.len() != self.columns.len() {
+            return cfg;
+        }
+        // Eine deklarierte Zeitachse hat Vorrang vor einem bloßen Namen wie
+        // "X". Messspalten wie "X [Hz]" dürfen nicht als Sekunden verschwinden.
+        let mut has_time_header = false;
+        for (i, header) in self.headers.iter().enumerate() {
+            if !units::looks_like_time_header(header) {
+                continue;
+            }
+            has_time_header = true;
+            if !is_strictly_increasing(&self.columns[i]) {
+                continue;
+            }
+            if let Some((_, factor)) = self.column_time_unit(i) {
+                cfg.time_column = Some(i);
+                cfg.time_unit_seconds = factor;
+                return cfg;
+            }
+            if self.units[i].is_empty() && units::is_time_name(header.trim()) {
+                cfg.time_column.get_or_insert(i);
+            }
+        }
+        if !has_time_header && is_strictly_increasing(&self.columns[0]) {
+            if let Some((_, factor)) = self.column_time_unit(0) {
+                cfg.time_column = Some(0);
+                cfg.time_unit_seconds = factor;
+            } else if self.units[0].is_empty() {
+                cfg.time_column = Some(0);
+            }
         }
         cfg
+    }
+
+    pub(crate) fn column_time_unit(&self, index: usize) -> Option<(String, f64)> {
+        let hint = units::detect_time_unit_in_header(self.headers.get(index)?);
+        let unit = self.units.get(index)?.trim();
+        if unit.is_empty() {
+            return hint;
+        }
+        let factor = units::time_unit_to_seconds(unit)?;
+        if hint.is_some_and(|(_, f)| f != factor) {
+            return None;
+        }
+        Some((unit.to_owned(), factor))
     }
 
     pub fn to_dataset(&self, cfg: &TableConfig) -> anyhow::Result<Dataset> {
         anyhow::ensure!(
             !self.columns.is_empty(),
             tr!("Die Tabelle enthält keine numerischen Spalten", "The table has no numeric columns")
+        );
+        anyhow::ensure!(
+            self.headers.len() == self.columns.len() && self.units.len() == self.columns.len(),
+            tr!(
+                "Die Anzahl der Spalten, Überschriften und Einheiten stimmt nicht überein",
+                "Column, header and unit counts differ"
+            )
         );
         let mut ds = Dataset {
             source: self.source.clone(),
@@ -104,6 +168,11 @@ impl RawTable {
             }
         };
 
+        let source_time_unit = cfg
+            .time_column
+            .and_then(|i| self.column_time_unit(i))
+            .filter(|(_, factor)| *factor == cfg.time_unit_seconds)
+            .map(|(unit, _)| unit);
         for (ci, col) in self.columns.iter().enumerate() {
             if Some(ci) == cfg.time_column {
                 continue;
@@ -131,7 +200,7 @@ impl RawTable {
                     xs.drain(..first);
                     vs.drain(..first);
                     let x = uniform_if_possible(xs);
-                    make_channel(&self.headers[ci], &self.units[ci], vs, x)
+                    make_channel(&self.headers[ci], &self.units[ci], vs, x, source_time_unit.as_deref().unwrap_or("s"))
                 }
                 None => {
                     let Some((first, vs)) = trim_empty_edges(col, &mut ds.notes, &self.headers[ci]) else {
@@ -145,15 +214,17 @@ impl RawTable {
                             dx: 1.0 / cfg.fallback_rate,
                             x0: first as f64 / cfg.fallback_rate,
                         },
+                        "s",
                     )
                 }
             };
-            if ch.sampling_irregularity() > 0.01 {
+            let irregularity = ch.sampling_irregularity();
+            if irregularity > 0.01 {
                 ds.notes.push(tr_fmt!(
-                    "Kanal '{}': Zeitachse nicht äquidistant (max. Abweichung {:.1} %). FFT/PSD verwenden die mittlere Abtastrate.",
-                    "Channel '{}': time axis is unevenly spaced (max. deviation {:.1}%). FFT/PSD use the average sample rate.",
+                    "Kanal '{}': Zeitachse nicht äquidistant (max. Abweichung {:.1} %). FFT und PSD benötigen ein gleichmäßiges Zeitraster.",
+                    "Channel '{}': time axis is unevenly spaced (max. deviation {:.1}%). FFT and PSD require a uniform time grid.",
                     ch.name,
-                    ch.sampling_irregularity() * 100.0
+                    irregularity * 100.0
                 ));
             }
             ds.channels.push(ch);
@@ -177,7 +248,7 @@ impl RawTable {
     }
 }
 
-fn make_channel(name: &str, unit: &str, values: Vec<f64>, x: XAxis) -> Channel {
+fn make_channel(name: &str, unit: &str, values: Vec<f64>, x: XAxis, source_x_unit: &str) -> Channel {
     Channel {
         name: name.to_string(),
         unit: unit.to_string(),
@@ -186,7 +257,7 @@ fn make_channel(name: &str, unit: &str, values: Vec<f64>, x: XAxis) -> Channel {
         x,
         x_is_time: true,
         x_unit: "s".into(),
-        source_x_unit: "s".into(),
+        source_x_unit: source_x_unit.into(),
         metadata: Default::default(),
     }
 }
@@ -217,8 +288,8 @@ fn trim_empty_edges(col: &[f64], notes: &mut Vec<String>, name: &str) -> Option<
 }
 
 fn is_strictly_increasing(v: &[f64]) -> bool {
-    let finite: Vec<f64> = v.iter().copied().filter(|x| x.is_finite()).collect();
-    finite.len() >= 2 && finite.windows(2).all(|w| w[1] > w[0])
+    let finite = v.iter().filter(|x| x.is_finite());
+    finite.clone().nth(1).is_some() && finite.is_sorted_by(|a, b| a < b)
 }
 
 #[cfg(test)]
@@ -237,8 +308,59 @@ mod tests {
         assert_eq!(cfg.time_column, Some(0));
         assert_eq!(cfg.time_unit_seconds, 1e-3);
         let ds = t.to_dataset(&cfg).unwrap();
+        assert_eq!(ds.channels[0].source_x_unit, "ms");
         let fs = ds.channels[0].sample_rate().unwrap();
         assert!((fs - 2000.0).abs() < 1e-6, "fs = {fs}");
+        let bytes = crate::io::raw_export::encode_dataset(&ds).unwrap();
+        let (restored, _) = crate::io::imc::read_bytes(&bytes).unwrap();
+        assert_eq!(restored.channels[0].x_values(), ds.channels[0].x_values());
+    }
+
+    #[test]
+    fn declared_time_takes_precedence_over_a_rising_signal() {
+        for header in ["X [Hz]", "X [m/s]", "X", "U [V]"] {
+            let csv = format!("{header};time-us;I\n0;0;1\n1;2;3\n2;4;5");
+            let t = crate::io::text::read_text(csv.as_bytes()).unwrap();
+            let cfg = t.suggest_config();
+            assert_eq!(t.declared_time_config(), Some(cfg.clone()));
+            assert_eq!(cfg.time_column, Some(1), "{header}");
+            assert_eq!(cfg.time_unit_seconds, 1e-6);
+            let ds = t.to_dataset(&cfg).unwrap();
+            assert_eq!(ds.channels[0].values, [0.0, 1.0, 2.0]);
+            assert_eq!(ds.channels[0].x_values(), [0.0, 2e-6, 4e-6]);
+        }
+    }
+
+    #[test]
+    fn declared_time_requires_a_complete_shared_grid() {
+        for (second, allowed) in [("500", true), ("1", false), ("", false)] {
+            let csv = format!("U [V]: X [s];U [V];I: X [ms];I [A]\n0;1;0;4\n0.5;2;{second};5\n1;3;1000;6");
+            let t = crate::io::text::read_text(csv.as_bytes()).unwrap();
+            assert_eq!(t.units, ["s", "V", "ms", "A"]);
+            assert_eq!(t.declared_time_config().is_some(), allowed, "{csv}");
+        }
+        for csv in ["Time;U\n1;2\n2;3", "A;B\n1;2\n2;3", "Time [s];U\n0;1\n;2\n1;3"] {
+            let t = crate::io::text::read_text(csv.as_bytes()).unwrap();
+            assert_eq!(t.declared_time_config(), None, "{csv}");
+        }
+    }
+
+    #[test]
+    fn explicit_non_time_units_and_single_signals_are_not_consumed_as_time() {
+        for csv in ["X [m/s];Y\n1;4\n2;5", "U [V];I [A]\n1;4\n2;5", "time_ms;I\ns;A\n1;4\n2;5", "X\n1\n2"] {
+            let t = crate::io::text::read_text(csv.as_bytes()).unwrap();
+            assert_eq!(t.suggest_config().time_column, None, "{csv}");
+        }
+    }
+
+    #[test]
+    fn malformed_table_reports_a_shape_error_instead_of_indexing_missing_units() {
+        let t = RawTable {
+            headers: vec!["t".into(), "U".into()],
+            columns: vec![vec![0.0, 1.0], vec![1.0, 2.0]],
+            ..Default::default()
+        };
+        assert!(t.to_dataset(&t.suggest_config()).is_err());
     }
 
     #[test]

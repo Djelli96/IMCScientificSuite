@@ -22,7 +22,6 @@ use crate::analysis::vibration::{BearingGeometry, SpeedSource};
 use crate::analysis::{Signal, electrical, fatigue, frequency, norms, statistics, timefreq, vibration};
 use crate::data::align_pair_with_time;
 use crate::demo;
-use crate::io::{self, Loaded};
 use crate::report::AnalysisOutput;
 
 const SHOTS: [&str; 8] = [
@@ -95,22 +94,8 @@ fn show(app: &mut App, tab: Tab, results: Vec<AnalysisOutput>) {
 fn prepare(app: &mut App, step: usize) -> Result<()> {
     match step {
         0 => {
-            let path = std::env::temp_dir().join("Didi_Demo_Pruefstand.raw");
-            std::fs::write(&path, demo::demo_raw())?;
-            let Loaded::Dataset(ds, reports) = io::load(&path)? else {
-                anyhow::bail!("Demo nicht als imc-RAW erkannt")
-            };
-            let mut ds = ds;
-            // Nur den Dateinamen zeigen – kein lokaler Benutzerpfad in öffentlichen Bildern
-            ds.source = PathBuf::from("Didi_Demo_Pruefstand.raw");
             app.state.compact_results = true;
-            app.state.files.push(LoadedData {
-                ds: Arc::new(ds),
-                revision: Arc::new(()),
-                reports,
-                table: None,
-                table_cfg: Default::default(),
-            });
+            app.state.files.push(LoadedData::demo()?);
             app.state.active = Some(0);
             app.state.sync_selection();
             app.state.primary = idx(app, "Beschleunigung Lager");
@@ -213,16 +198,19 @@ fn prepare(app: &mut App, step: usize) -> Result<()> {
                 .collect();
             ch.x = crate::data::XAxis::Uniform { x0: 0.0, dx: 0.00001 };
             ch.metadata = Default::default();
-            let result = crate::analysis::pulse::analysis(
-                &ch,
-                crate::analysis::pulse::PulseOptions {
-                    range: Some((0.0395, 0.0405)),
-                    ..Default::default()
-                },
-            )?;
+            app.state.p.pulse_limit_range = true;
+            app.state.p.pulse_start = 0.0395;
+            app.state.p.pulse_end = 0.0405;
+            let result = crate::analysis::pulse::analysis(&ch, app.state.p.pulse_options())?;
+            let revision = app.state.active_data().context("keine Datei")?.revision.clone();
+            let name = app.state.append_channel(&revision, ch).context("Stromstoß fehlt")?;
+            app.state.select_primary(idx(app, &name));
+            app.state.checked.fill(false);
             show(app, Tab::Electrical, vec![result]);
         }
         7 => {
+            app.state.select_primary(idx(app, "Spannung L1"));
+            app.state.select_secondary(idx(app, "Strom L1"));
             let ds = &app.state.active_data().context("keine Datei")?.ds;
             let x = ds.find("Strom L1").context("Strom fehlt")?;
             let y = ds.find("Spannung L1").context("Spannung fehlt")?;

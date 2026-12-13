@@ -2,6 +2,7 @@
 //! Auswertungen, aktuelle Ergebnisse und Berichtsinhalt.
 
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
@@ -13,6 +14,8 @@ use crate::io::imc::ChannelReport;
 use crate::report::{AnalysisOutput, document::ReportMeta};
 
 pub struct LoadedData {
+    /// Geöffnete Datei. Bei Austauschformaten kann `ds.source` die ursprüngliche Messung bezeichnen.
+    pub path: PathBuf,
     pub ds: Arc<Dataset>,
     /// Bleibt beim Anhängen von Kanälen stabil; wechselt beim Neuaufbau der Daten.
     pub revision: Arc<()>,
@@ -23,6 +26,21 @@ pub struct LoadedData {
 }
 
 impl LoadedData {
+    /// Decode the bundled example in memory so concurrent sessions cannot
+    /// replace one another's files in the system temp directory.
+    pub fn demo() -> Result<Self> {
+        let (mut ds, reports) = crate::io::imc::read_bytes(&crate::demo::demo_raw())?;
+        ds.source = "Didi_Demo_Pruefstand.raw".into();
+        Ok(Self {
+            path: ds.source.clone(),
+            ds: Arc::new(ds),
+            revision: Arc::new(()),
+            reports,
+            table: None,
+            table_cfg: Default::default(),
+        })
+    }
+
     pub fn extend_channels(&mut self, channels: Vec<crate::data::Channel>) {
         // The dataset Arc is the view's structural version. Appending does
         // not replace the source-data revision used by already running jobs.
@@ -161,6 +179,17 @@ pub struct Params {
     pub calc_unit: String,
 }
 
+impl Params {
+    pub fn pulse_options(&self) -> crate::analysis::pulse::PulseOptions {
+        crate::analysis::pulse::PulseOptions {
+            range: self.pulse_limit_range.then_some((self.pulse_start, self.pulse_end)),
+            mode: self.pulse_mode,
+            baseline: self.pulse_baseline,
+            fraction: self.pulse_fraction,
+        }
+    }
+}
+
 impl Default for Params {
     fn default() -> Self {
         Self {
@@ -254,6 +283,7 @@ pub struct AppState {
     pub analysis_tab: Tab,
     pub channel_search: String,
     pub results: Vec<Arc<AnalysisOutput>>,
+    pub last_analysis_job: Option<u64>,
     /// Zähler, damit Diagramm-IDs/Texturen bei neuen Ergebnissen erneuert werden
     pub result_generation: u64,
     pub report: Vec<Arc<AnalysisOutput>>,
@@ -281,6 +311,7 @@ impl Default for AppState {
             analysis_tab: Tab::Electrical,
             channel_search: String::new(),
             results: vec![],
+            last_analysis_job: None,
             result_generation: 0,
             report: vec![],
             report_preview: None,
@@ -319,30 +350,57 @@ impl AppState {
         self.fs_override = 1000.0;
     }
 
+    pub fn invalidate_analysis(&mut self) {
+        self.results.clear();
+        self.last_analysis_job = None;
+    }
+
+    fn reset_time_axis(&mut self) {
+        self.invalidate_analysis();
+        self.reset_sample_rate();
+        let view = &mut self.p.curve_view;
+        view.a = None;
+        view.b = None;
+        view.next_b = false;
+        view.reset = view.reset.wrapping_add(1);
+    }
+
+    fn reset_file_selection(&mut self) {
+        self.primary = 0;
+        self.secondary = 1;
+        self.checked.clear();
+        self.channel_search.clear();
+        self.reset_time_axis();
+    }
+
     pub fn select_file(&mut self, index: usize) {
         if self.active != Some(index) {
             self.active = Some(index);
-            self.primary = 0;
-            self.secondary = 1;
-            self.checked.clear();
-            self.p.curve_view.a = None;
-            self.p.curve_view.b = None;
-            self.reset_sample_rate();
+            self.reset_file_selection();
         }
         self.sync_selection();
     }
 
     pub fn select_primary(&mut self, index: usize) {
         if self.primary != index {
+            if self.secondary == index {
+                self.secondary = self.primary;
+            }
             self.primary = index;
             self.reset_sample_rate();
+            self.invalidate_analysis();
         }
     }
 
     pub fn select_secondary(&mut self, index: usize) {
-        if self.secondary != index {
+        if index == self.secondary {
+            return;
+        }
+        if index == self.primary {
+            self.select_primary(self.secondary);
+        } else {
             self.secondary = index;
-            self.reset_sample_rate();
+            self.invalidate_analysis();
         }
     }
 
@@ -350,10 +408,7 @@ impl AppState {
         self.files.remove(index);
         self.active = match self.active {
             Some(active) if active == index => {
-                self.primary = 0;
-                self.secondary = 1;
-                self.checked.clear();
-                self.reset_sample_rate();
+                self.reset_file_selection();
                 self.files.len().checked_sub(1).map(|last| index.min(last))
             }
             Some(active) if active > index => Some(active - 1),
@@ -392,12 +447,13 @@ impl AppState {
         let find = |name: Option<&str>| name.and_then(|name| channels.iter().position(|channel| channel.name == name));
         let new_primary = find(primary.as_deref());
         let new_secondary = find(secondary.as_deref());
-        self.primary = new_primary.unwrap_or(0);
+        self.primary = new_primary.unwrap_or(usize::from(new_secondary == Some(0) && channels.len() > 1));
         self.secondary = new_secondary.unwrap_or(channels.len());
         self.checked = channels.iter().map(|channel| checked.contains(&channel.name)).collect();
-        if new_primary.is_none() || new_secondary.is_none() {
+        if new_primary.is_none() {
             self.reset_sample_rate();
         }
+        self.invalidate_analysis();
         self.sync_selection();
     }
 
@@ -415,7 +471,7 @@ impl AppState {
         };
         if self.active == Some(index) {
             self.with_named_selection(apply);
-            self.reset_sample_rate();
+            self.reset_time_axis();
         } else {
             apply(&mut self.files[index]);
         }
@@ -509,6 +565,7 @@ mod tests {
 
     fn file_with_channel(name: &str) -> LoadedData {
         LoadedData {
+            path: name.into(),
             ds: Arc::new(Dataset {
                 channels: vec![Channel {
                     name: name.into(),
@@ -528,6 +585,27 @@ mod tests {
             table: None,
             table_cfg: Default::default(),
         }
+    }
+
+    #[test]
+    fn pulse_actions_use_the_selected_window_and_peak_settings() {
+        use crate::analysis::pulse::PeakMode;
+        let mut params = Params {
+            pulse_start: 0.02,
+            pulse_end: 0.08,
+            pulse_limit_range: true,
+            pulse_mode: PeakMode::Negative,
+            pulse_baseline: 1.0,
+            pulse_fraction: 0.3,
+            ..Default::default()
+        };
+        let options = params.pulse_options();
+        assert_eq!(options.range, Some((0.02, 0.08)));
+        assert_eq!(options.mode, PeakMode::Negative);
+        assert_eq!(options.baseline, 1.0);
+        assert_eq!(options.fraction, 0.3);
+        params.pulse_limit_range = false;
+        assert!(params.pulse_options().range.is_none());
     }
 
     #[test]
@@ -556,6 +634,74 @@ mod tests {
         assert!(state.append_channel(&revision, channel).is_none());
         assert_eq!(state.channel_names(), vec!["C"]);
         assert_eq!(state.checked, vec![false]);
+    }
+
+    #[test]
+    fn switching_measurements_discards_only_the_current_view_and_pending_analysis() {
+        let mut state = AppState {
+            files: vec![file_with_channel("A"), file_with_channel("B"), file_with_channel("C")],
+            active: Some(1),
+            last_analysis_job: Some(13),
+            channel_search: "B".into(),
+            ..Default::default()
+        };
+        state.set_results(vec![AnalysisOutput::new("Test", "Peak", "B")]);
+        state.report = state.results.clone();
+        state.p.curve_view.a = Some(0.75);
+        state.p.curve_view.next_b = true;
+        state.close_file(0);
+        assert_eq!(state.last_analysis_job, Some(13));
+        assert_eq!(state.results.len(), 1);
+        assert_eq!(state.p.curve_view.a, Some(0.75));
+        state.close_file(0);
+        assert_eq!(state.channel_names(), ["C"]);
+        assert!(state.results.is_empty());
+        assert!(state.last_analysis_job.is_none());
+        assert!(state.channel_search.is_empty());
+        assert!(state.p.curve_view.a.is_none() && !state.p.curve_view.next_b);
+        assert_eq!(state.report[0].channel, "B");
+
+        state.files.push(file_with_channel("D"));
+        state.set_results(vec![AnalysisOutput::new("Test", "Peak", "C")]);
+        state.p.curve_view.b = Some(0.5);
+        state.select_file(1);
+        assert!(state.results.is_empty());
+        assert!(state.p.curve_view.b.is_none());
+        assert_eq!(state.report.len(), 1);
+    }
+
+    #[test]
+    fn choosing_the_other_role_swaps_the_pair_without_picking_a_third_channel() {
+        let mut file = file_with_channel("A");
+        file.extend_channels(vec![
+            file_with_channel("B").ds.channels[0].clone(),
+            file_with_channel("C").ds.channels[0].clone(),
+        ]);
+        let mut state = AppState {
+            files: vec![file],
+            active: Some(0),
+            fs_override_on: true,
+            fs_override: 42.0,
+            ..Default::default()
+        };
+        state.sync_selection();
+        state.select_secondary(2);
+        assert_eq!(state.fs_override(), Some(42.0));
+        state.set_results(vec![AnalysisOutput::new("Test", "Peak", "A")]);
+        state.last_analysis_job = Some(17);
+        state.select_secondary(0);
+        state.sync_selection();
+        assert_eq!((state.primary, state.secondary), (2, 0));
+        assert_eq!(state.checked_indices(), [2]);
+        assert!(state.fs_override().is_none());
+        assert!(state.results.is_empty());
+        assert!(state.last_analysis_job.is_none());
+        state.checked = vec![true, true, false];
+        state.select_secondary(2);
+        assert_eq!((state.primary, state.secondary), (0, 2));
+        assert_eq!(state.checked_indices(), [0, 1]);
+        state.select_primary(2);
+        assert_eq!((state.primary, state.secondary), (2, 0));
     }
 
     #[test]
@@ -616,7 +762,13 @@ mod tests {
         let config = state.files[0].table_cfg.clone();
         let mut dataset = (*state.files[0].ds).clone();
         dataset.channels.reverse();
+        state.set_results(vec![AnalysisOutput::new("Test", "Peak", "B")]);
+        state.last_analysis_job = Some(19);
+        state.p.curve_view.a = Some(1.0);
         assert!(state.apply_table(&original, &config, dataset.clone()));
+        assert!(state.results.is_empty());
+        assert!(state.last_analysis_job.is_none());
+        assert!(state.p.curve_view.a.is_none());
         assert!(!state.apply_table(&original, &config, dataset));
         assert_eq!((state.primary, state.secondary), (0, 1));
         assert_eq!(state.checked, vec![true, false]);

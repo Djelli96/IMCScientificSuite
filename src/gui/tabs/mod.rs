@@ -12,6 +12,7 @@ mod timedomain;
 mod vibration;
 
 use eframe::egui::{self, RichText};
+pub(super) use electrical::{run_curve, run_pulse};
 
 use super::app::App;
 use super::results;

@@ -12,7 +12,6 @@ use scientific_suite::{
     acceptance_report,
     analysis::pulse::{self, PeakMode, PulseOptions},
     data::{Channel, Dataset},
-    io::{self, Loaded, export},
 };
 use serde::Serialize;
 
@@ -21,6 +20,7 @@ imc_test FILE --profile PROFILE.json [--pdf REPORT.pdf]
 
 Run an offline acceptance test and print a JSON result. At least one limit
 is required. Limits are inclusive; no hardware commands are issued.
+Tables require a declared time column with a known time unit.
 
   --peak-min VALUE         Minimum peak excursion from baseline, in channel units
   --peak-max VALUE         Maximum peak excursion from baseline, in channel units
@@ -255,20 +255,9 @@ fn run(args: Args) -> Result<Verdict> {
 }
 
 fn inspect(args: &Args, report: &mut Report<'_>) -> Result<Observation> {
-    let dataset = match io::load(&args.input)? {
-        Loaded::Dataset(dataset, _) => dataset,
-        Loaded::Table(table) => {
-            let config = table.suggest_config();
-            ensure!(
-                config.time_column.is_some(),
-                "Specify a time column in the Suite and export the dataset before testing this table"
-            );
-            table.to_dataset(&config)?
-        }
-    };
+    let dataset = acceptance::load_recording(&args.input)?;
     report.import_notes = dataset.notes.clone();
     report.import_warnings = dataset.metadata.import_warnings.clone();
-    export::validate_dataset(&dataset)?;
     let ch = select_channel(&dataset, &args.channel)?;
     report.channel_unit = Some(ch.unit.clone());
     if let Some(unit) = &args.expected_unit {

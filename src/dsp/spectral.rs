@@ -20,12 +20,18 @@ pub(crate) fn segment_length(samples: usize, requested: usize) -> usize {
 /// Welch-Verfahren: Segmente mit 50 % Überlappung, Mittelwert je Segment entfernt,
 /// einseitige Dichte (Einheit²/Hz). `nperseg` wird bei kurzen Signalen verkleinert.
 pub fn welch(x: &[f64], fs: f64, nperseg: usize, window: Window) -> Psd {
+    let noverlap = segment_length(x.len(), nperseg) / 2;
+    welch_with_overlap(x, fs, nperseg, window, noverlap)
+}
+
+/// Welch-PSD mit einer Überlappung von `noverlap` Samples je Segment.
+pub fn welch_with_overlap(x: &[f64], fs: f64, nperseg: usize, window: Window, noverlap: usize) -> Psd {
     let n = x.len();
     if n < 4 {
         return Psd::default();
     }
     let nperseg = segment_length(n, nperseg);
-    let step = (nperseg / 2).max(1);
+    let step = nperseg - noverlap.min(nperseg - 1);
     let w = window.coefficients(nperseg);
     let scale = 1.0 / (fs * w.iter().map(|v| v * v).sum::<f64>());
     let nfreq = nperseg / 2 + 1;

@@ -159,9 +159,10 @@ fn looks_like_unit_row(row: &[Cell]) -> bool {
         .filter_map(|c| if let Cell::Text(s) = c { Some(s.trim().to_string()) } else { None })
         .collect();
     !texts.is_empty()
-        && texts
-            .iter()
-            .all(|s| s.len() <= 10 && (s.starts_with('[') || s.chars().all(|c| c.is_alphabetic() || "/^²³µ%°*·-1234".contains(c))))
+        && texts.iter().all(|s| {
+            crate::data::units::time_unit_to_seconds(s).is_some()
+                || (s.len() <= 10 && (s.starts_with('[') || s.chars().all(|c| c.is_alphabetic() || "/^²³µ%°*·-1234".contains(c))))
+        })
         && texts.iter().any(|s| {
             let t = s.trim_matches(|c| c == '[' || c == ']');
             crate::data::units::time_unit_to_seconds(t).is_some()
@@ -172,7 +173,7 @@ fn looks_like_unit_row(row: &[Cell]) -> bool {
 }
 
 fn bracket_unit(header: &str) -> Option<String> {
-    let a = header.find('[')?;
+    let a = header.rfind('[')?;
     let b = header.rfind(']')?;
     (b > a + 1).then(|| header[a + 1..b].trim().to_string())
 }

@@ -292,7 +292,7 @@ fn run_batch(args: &Args, report: Option<&mut BatchReport>) -> Result<()> {
 struct Batch<'a> {
     args: &'a Args,
     paths: &'a BTreeSet<PathBuf>,
-    destinations: BTreeSet<PathBuf>,
+    destinations: BTreeSet<String>,
     output_ready: bool,
     failures: usize,
     report: Option<&'a mut BatchReport>,
@@ -324,9 +324,12 @@ impl Batch<'_> {
         let mut sequence = 1;
         let output = loop {
             let suffix = if sequence == 1 { String::new() } else { format!("_{sequence}") };
-            let candidate = self.args.output.join(format!("{name}{suffix}.{}", self.args.format));
-            if self.destinations.insert(candidate.clone()) {
-                break candidate;
+            let filename = format!("{name}{suffix}.{}", self.args.format);
+            // Windows normally resolves case variants to the same file.
+            // --overwrite must never replace an earlier output from this batch.
+            let key = if cfg!(windows) { filename.to_uppercase() } else { filename.clone() };
+            if self.destinations.insert(key) {
+                break self.args.output.join(filename);
             }
             sequence += 1;
         };
@@ -418,6 +421,7 @@ fn known_extension(path: &Path) -> bool {
                 | "asc"
                 | "json"
                 | "h5"
+                | "hdf"
                 | "hdf5"
                 | "parquet"
                 | "xlsx"

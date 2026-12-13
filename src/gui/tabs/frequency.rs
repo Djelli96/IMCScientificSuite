@@ -80,9 +80,9 @@ pub fn params(ui: &mut egui::Ui, app: &mut App) {
                 "Power spectral density in unit²/Hz, averaged across segments"
             ),
         ) {
-            let (n, w) = (app.state.p.nperseg, app.state.p.window);
+            let (n, w, overlap) = (app.state.p.nperseg, app.state.p.window, app.state.p.overlap_pct);
             if let Some(s) = primary(app) {
-                app.analyze("PSD", move || Ok(vec![frequency::psd_analysis(&s, n, w)]));
+                app.analyze("PSD", move || Ok(vec![frequency::psd_analysis_with_overlap(&s, n, w, overlap)]));
             }
         }
     });

@@ -54,6 +54,19 @@ angezeigte Breitenintervall und werden auf Ampere umgerechnet. Fehlende Flanken,
 Messlücken und Segmentgrenzen liefern keine erfundene vollständige Pulsbreite.
 Der analoge Spitzenwert zwischen zwei Abtastpunkten ist nicht rekonstruierbar.
 
+Die Zeitfenster für Pulse, Prüfungen und den selektiven IMC3-Import schließen
+beide Grenzen ein. Bei gleichmäßigem Raster zählt zum Beispiel der Messwert
+nach drei Schritten von 0,1 s zum Fenster von 0 bis 0,3 s. Für die Pulsbreite,
+Ladung und I²t verwendet die Suite die Zeitabstände direkt im Abtastraster.
+
+Für automatische Prüfungen mit `imc_test` und `imc_finalize` brauchen Tabellen
+eine vollständig belegte, streng steigende Zeitspalte mit erkennbarer Einheit,
+etwa `Zeit [ms]`. Mehrere deklarierte Zeitspalten müssen nach der Umrechnung
+in Sekunden dasselbe Raster ergeben. Bei fehlender oder mehrdeutiger Zeitachse
+lautet das Urteil „nicht entscheidbar“ (Exitcode 2). In der Oberfläche lässt
+sich die Achse unter **Messdaten → Zeitachse des Tabellenimports** festlegen.
+Anschließend kann die Messung etwa als JSON exportiert und geprüft werden.
+
 ## Powercurve
 
 **Auswertung → Strom & Spannung → Powercurve / XY** stellt den Hauptkanal als Y

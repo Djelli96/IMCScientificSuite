@@ -1,6 +1,6 @@
 //! Measured pulse peaks: scan original samples before any plotting decimation.
 use super::quantity::{Quantity, classify};
-use crate::data::Channel;
+use crate::data::{Channel, XAxis};
 use crate::dsp::decimate_minmax;
 use crate::report::{AnalysisOutput, PlotSpec, Series, SeriesStyle, Table, fmt_num};
 use anyhow::{Result, ensure};
@@ -47,7 +47,7 @@ pub struct PulseMetrics {
 
 /// The winning sample is measured, including negative spikes and acquisition endpoints.
 pub fn measured_peak(ch: &Channel, range: Option<(f64, f64)>, mode: PeakMode) -> Option<MeasuredPeak> {
-    measured_peak_around(ch, range, mode, 0.0)
+    measured_peak_around(ch, range.map(|window| ch.x.snap_window(window)), mode, 0.0)
 }
 
 fn measured_peak_around(ch: &Channel, range: Option<(f64, f64)>, mode: PeakMode, baseline: f64) -> Option<MeasuredPeak> {
@@ -82,7 +82,7 @@ fn same_segment(ch: &Channel, a: usize, b: usize) -> bool {
 }
 
 pub fn measure(ch: &Channel, options: PulseOptions) -> Result<PulseMetrics> {
-    if let crate::data::XAxis::Explicit(x) = &ch.x {
+    if let XAxis::Explicit(x) = &ch.x {
         ensure!(x.len() == ch.len(), tr!("X- und Y-Werte sind unterschiedlich lang", "X/Y lengths differ"));
     }
     ensure!(
@@ -94,7 +94,8 @@ pub fn measure(ch: &Channel, options: PulseOptions) -> Result<PulseMetrics> {
         options.baseline.is_finite() && options.fraction.is_finite() && options.fraction > 0.0 && options.fraction < 1.0,
         tr!("Ungültiger Grundwert oder Anteil für die Impulsbreite", "Invalid baseline or pulse fraction")
     );
-    let peak = measured_peak_around(ch, options.range, options.mode, options.baseline)
+    let range = options.range.map(|window| ch.x.snap_window(window));
+    let peak = measured_peak_around(ch, range, options.mode, options.baseline)
         .ok_or_else(|| anyhow::anyhow!(tr!("Keine gültigen Messwerte im gewählten Bereich", "No valid samples in the selected range")))?;
     let excursion = peak.value - options.baseline;
     match options.mode {
@@ -114,9 +115,15 @@ pub fn measure(ch: &Channel, options: PulseOptions) -> Result<PulseMetrics> {
     let direction = excursion.signum();
     let level = excursion.abs() * options.fraction;
     let signed = |v: f64| (v - options.baseline) * direction;
-    let in_range = |t: f64| t.is_finite() && options.range.is_none_or(|(a, b)| t >= a && t <= b);
-    let mut left = None;
-    let mut right = None;
+    let in_range = |t: f64| t.is_finite() && range.is_none_or(|(a, b)| t >= a && t <= b);
+    // Keep durations local. Subtracting absolute crossing timestamps at a
+    // large time origin can change the verdict of an inclusive width limit.
+    let interval = |a: usize, b: usize| match ch.x {
+        XAxis::Uniform { dx, .. } => (b - a) as f64 * dx,
+        XAxis::Explicit(_) => ch.x_at(b) - ch.x_at(a),
+    };
+    let mut left_span = None;
+    let mut right_span = None;
     let mut lo = peak.index;
     while lo > 0 {
         let (a, b) = (lo - 1, lo);
@@ -126,7 +133,7 @@ pub fn measure(ch: &Channel, options: PulseOptions) -> Result<PulseMetrics> {
         }
         if signed(ch.values[a]) <= level {
             let (va, vb) = (signed(ch.values[a]), signed(ch.values[b]));
-            left = Some(ta + (level - va) / (vb - va) * (tb - ta));
+            left_span = Some((vb - level) / (vb - va) * interval(a, b));
             break;
         }
         lo -= 1;
@@ -140,35 +147,34 @@ pub fn measure(ch: &Channel, options: PulseOptions) -> Result<PulseMetrics> {
         }
         if signed(ch.values[b]) <= level {
             let (va, vb) = (signed(ch.values[a]), signed(ch.values[b]));
-            right = Some(ta + (level - va) / (vb - va) * (tb - ta));
+            right_span = Some((va - level) / (va - vb) * interval(a, b));
             break;
         }
         hi += 1;
     }
-    let width = left.zip(right).map(|(a, b)| b - a);
+    let left = left_span.map(|dt| ch.x_at(lo) - dt);
+    let right = right_span.map(|dt| ch.x_at(hi) + dt);
+    let width = left_span.zip(right_span).map(|(a, b)| interval(lo, hi) + (a + b));
     let (quantity, factor, _) = classify(&ch.unit);
     let mut charge = None;
     let mut i2t = None;
-    if let Some((a, b)) = left.zip(right)
+    if let Some((a, b)) = left_span.zip(right_span)
         && quantity == Quantity::Current
     {
-        let mut points = vec![(a, excursion.signum() * level * factor)];
-        for k in lo..=hi {
-            let t = ch.x_at(k);
-            if t > a && t < b {
-                points.push((t, (ch.values[k] - options.baseline) * factor));
-            }
-        }
-        points.push((b, excursion.signum() * level * factor));
+        let edge = direction * level * factor;
+        let current = |k: usize| (ch.values[k] - options.baseline) * factor;
         let mut q = 0.0;
         let mut energy = 0.0;
-        for w in points.windows(2) {
-            let ((t0, i0), (t1, i1)) = (w[0], w[1]);
-            let dt = t1 - t0;
+        let mut integrate = |dt: f64, i0: f64, i1: f64| {
             q += dt * (i0 + i1) / 2.0;
             // Exact integral of the square of a linearly interpolated current.
             energy += dt * (i0 * i0 + i0 * i1 + i1 * i1) / 3.0;
+        };
+        integrate(a, edge, current(lo));
+        for k in lo..hi {
+            integrate(interval(k, k + 1), current(k), current(k + 1));
         }
+        integrate(b, current(hi), edge);
         charge = Some(q);
         i2t = Some(energy);
     }
@@ -192,7 +198,8 @@ pub fn analysis(ch: &Channel, options: PulseOptions) -> Result<AnalysisOutput> {
     let p = m.peak;
     let name = tr_fmt!("Peak: {} {} bei {} s", "Peak: {} {} at {} s", fmt_num(p.value), ch.unit, time_label(p.time));
     let xs = ch.x_values();
-    let selected: Vec<_> = (0..ch.len()).filter(|&i| options.range.is_none_or(|(a, b)| xs[i] >= a && xs[i] <= b)).collect();
+    let range = options.range.map(|window| ch.x.snap_window(window));
+    let selected: Vec<_> = (0..ch.len()).filter(|&i| range.is_none_or(|(a, b)| xs[i] >= a && xs[i] <= b)).collect();
     let x: Vec<_> = selected.iter().map(|&i| xs[i]).collect();
     let y: Vec<_> = selected.iter().map(|&i| ch.values[i]).collect();
     let (x, y) = decimate_minmax(&x, &y, 6000);
@@ -277,7 +284,6 @@ mod tests {
             tr!("Ungültiger Grundwert oder Anteil für die Impulsbreite", "Invalid baseline or pulse fraction")
         );
     }
-    use crate::data::XAxis;
     fn channel(values: Vec<f64>) -> Channel {
         Channel {
             name: "I".into(),
@@ -308,6 +314,23 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn decimal_window_includes_the_same_samples_for_peak_flanks_and_plot() {
+        let mut ch = channel(vec![0.0, 0.0, 10.0, 0.0, 40.0]);
+        ch.x = XAxis::Uniform { dx: 0.1, x0: 0.0 };
+        let options = PulseOptions {
+            range: Some((0.1, 0.3)),
+            ..Default::default()
+        };
+        assert_eq!(measured_peak(&ch, Some((0.3, 0.3)), PeakMode::Absolute).unwrap().index, 3);
+        let pulse = measure(&ch, options).unwrap();
+        assert_eq!(pulse.peak.index, 2);
+        assert!((pulse.width.unwrap() - 0.1).abs() < 1e-14);
+        let out = analysis(&ch, options).unwrap();
+        let PlotSpec::Xy { series, .. } = &out.plots[0] else { panic!() };
+        assert_eq!(series[0].y, [0.0, 10.0, 0.0]);
+    }
+
     #[test]
     fn baseline_offset_dip_is_detected_by_excursion() {
         let ch = channel(vec![100.0, 90.0, 100.0]);
@@ -364,6 +387,18 @@ mod tests {
         let ch = channel(vec![f64::NAN, -10.0, 0.0]);
         assert!(measure(&ch, PulseOptions::default()).unwrap().width.is_none());
     }
+    #[test]
+    fn pulse_width_and_integrals_are_independent_of_uniform_time_origin() {
+        let mut ch = channel(vec![0.0, 1.0, 0.0]);
+        for x0 in [0.0, 1_700_000_000.0] {
+            ch.x = XAxis::Uniform { dx: 0.001, x0 };
+            let m = measure(&ch, PulseOptions::default()).unwrap();
+            assert_eq!(m.width, Some(0.001));
+            assert_eq!(m.charge, Some(0.00075));
+            assert!((m.i2t.unwrap() - 0.001 * 7.0 / 12.0).abs() < 1e-18);
+        }
+    }
+
     #[test]
     fn ma_converted_to_amps_and_squared_integral_is_exact_for_triangle() {
         let mut ch = channel(vec![0.0, 1000.0, 0.0]);

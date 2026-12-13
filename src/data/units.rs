@@ -12,12 +12,12 @@ pub fn time_unit_to_seconds(unit: &str) -> Option<f64> {
     let u = normalize_token(unit);
     let f = match u.as_str() {
         "s" | "sec" | "sek" | "second" | "seconds" | "sekunde" | "sekunden" => 1.0,
-        "ms" | "msec" | "msek" | "millisekunde" | "millisekunden" => 1e-3,
-        "us" | "µs" | "μs" | "usec" | "mikrosekunde" | "mikrosekunden" => 1e-6,
-        "ns" | "nsec" => 1e-9,
-        "min" | "minute" | "minuten" => 60.0,
-        "h" | "std" | "stunde" | "stunden" => 3600.0,
-        "d" | "tag" | "tage" => 86400.0,
+        "ms" | "msec" | "msek" | "millisecond" | "milliseconds" | "millisekunde" | "millisekunden" => 1e-3,
+        "us" | "µs" | "μs" | "usec" | "µsec" | "μsec" | "microsecond" | "microseconds" | "mikrosekunde" | "mikrosekunden" => 1e-6,
+        "ns" | "nsec" | "nanosecond" | "nanoseconds" | "nanosekunde" | "nanosekunden" => 1e-9,
+        "min" | "minute" | "minutes" | "minuten" => 60.0,
+        "h" | "hr" | "hour" | "hours" | "std" | "stunde" | "stunden" => 3600.0,
+        "d" | "day" | "days" | "tag" | "tage" => 86400.0,
         _ => return None,
     };
     Some(f)
@@ -25,20 +25,28 @@ pub fn time_unit_to_seconds(unit: &str) -> Option<f64> {
 
 /// Erkennt eine Zeiteinheit in einem Spaltenkopf wie `Zeit [ms]`, `t_ms`, `time (s)`.
 pub fn detect_time_unit_in_header(header: &str) -> Option<(String, f64)> {
-    // 1) Einheit in Klammern
+    // Eine zusammengesetzte Einheit wie [m/s] darf nicht über ihr Ende
+    // "/s]" als Zeitangabe erkannt werden.
+    let header = header.trim();
     for (open, close) in [('[', ']'), ('(', ')'), ('{', '}')] {
-        if let (Some(a), Some(b)) = (header.find(open), header.rfind(close))
+        if let (Some(a), Some(b)) = (header.rfind(open), header.rfind(close))
             && b > a
         {
             let inner = &header[a + open.len_utf8()..b];
             if let Some(f) = time_unit_to_seconds(inner) {
                 return Some((inner.trim().to_string(), f));
             }
+            if header.ends_with(close) {
+                return None;
+            }
         }
     }
     // 2) Suffix nach Trennzeichen: t_ms, time-us, Zeit/s
     for sep in ['_', '-', '/', ' ', '.'] {
         if let Some(pos) = header.rfind(sep) {
+            if sep == '/' && !is_time_name(header[..pos].trim()) {
+                continue;
+            }
             let tail = &header[pos + sep.len_utf8()..];
             if let Some(f) = time_unit_to_seconds(tail) {
                 return Some((tail.trim().to_string(), f));
@@ -50,9 +58,17 @@ pub fn detect_time_unit_in_header(header: &str) -> Option<(String, f64)> {
 
 /// Prüft, ob ein Spaltenkopf wie eine Zeitachse aussieht.
 pub fn looks_like_time_header(header: &str) -> bool {
-    let h = header.trim().to_lowercase();
-    let base = h.split(['[', '(', '_', ' ', '/']).next().unwrap_or("");
-    matches!(base, "t" | "time" | "zeit" | "timestamp" | "zeitstempel" | "x" | "sec" | "s")
+    // Beim eigenen Tabellenexport lautet die Achse "<Kanal>: X [s]".
+    let header = header.rsplit_once(": ").map_or(header, |(_, suffix)| suffix);
+    let base = header.trim().split(['[', '(', '{', '_', '-', '.', ' ', '/']).next().unwrap_or("");
+    is_time_name(base)
+}
+
+pub(super) fn is_time_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "t" | "time" | "zeit" | "timestamp" | "zeitstempel" | "x" | "sec" | "s"
+    )
 }
 
 /// Bekannte physikalische Basiseinheiten, bei denen SI-Präfixe sicher interpretiert
@@ -118,6 +134,17 @@ mod tests {
         assert!(looks_like_time_header("Zeit [ms]"));
         assert!(looks_like_time_header("t"));
         assert!(!looks_like_time_header("xl"));
+    }
+
+    #[test]
+    fn time_headers_accept_suffixes_but_not_compound_units() {
+        for header in ["time-us", "Zeit.µs", "t {μs}", "time/microseconds"] {
+            assert!(looks_like_time_header(header), "{header}");
+            assert_eq!(detect_time_unit_in_header(header).unwrap().1, 1e-6);
+        }
+        for header in ["X [m/s]", "X (mm/s)", "time [1/s]", "X m/s"] {
+            assert_eq!(detect_time_unit_in_header(header), None, "{header}");
+        }
     }
 
     #[test]

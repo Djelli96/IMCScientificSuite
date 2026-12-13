@@ -16,7 +16,7 @@ use crate::{
         pulse::{self, PeakMode, PulseOptions},
         quantity::{Quantity, classify},
     },
-    data::{Channel, Dataset, XAxis, units},
+    data::{Channel, Dataset, XAxis},
     io::{self, Loaded, export},
 };
 
@@ -319,19 +319,15 @@ pub fn evaluate(profile: &TestProfile, source: &Path) -> Result<TestReport> {
     Ok(report)
 }
 
-fn load_recording(source: &Path) -> Result<Dataset> {
+/// Load a recording for both single-channel and profile checks. Never infer
+/// seconds from an increasing counter or an unknown axis unit.
+pub fn load_recording(source: &Path) -> Result<Dataset> {
     let dataset = match io::load(source)? {
         Loaded::Dataset(dataset, _) => dataset,
         Loaded::Table(table) => {
-            let config = table.suggest_config();
-            let declared_time = config.time_column.is_some_and(|index| {
-                units::looks_like_time_header(&table.headers[index])
-                    && (units::detect_time_unit_in_header(&table.headers[index]).is_some() || units::time_unit_to_seconds(&table.units[index]).is_some())
-            });
-            ensure!(
-                declared_time,
-                "The table has no declared time column with a known unit; configure the time axis in the Suite and export it first"
-            );
+            let config = table.declared_time_config().context(
+                "The table needs an unambiguous declared time axis with a known unit. Configure the time axis in the Suite and export the dataset first.",
+            )?;
             table.to_dataset(&config)?
         }
     };
@@ -478,21 +474,15 @@ pub fn validate_window(channel: &Channel, window: Option<[f64; 2]>) -> Result<f6
             "Acceptance requires recorded values and a time axis"
         )
     );
-    if let XAxis::Explicit(times) = &channel.x {
-        ensure!(
-            times.windows(2).all(|pair| pair[0] < pair[1]),
-            tr!("Zeitwerte müssen streng ansteigen", "Time samples must be strictly increasing")
-        );
-    }
     let first = channel.x_at(0);
     let last = channel.x_at(channel.len() - 1);
     ensure!(
         first.is_finite() && last.is_finite(),
         tr!("Der aufgezeichnete Zeitbereich ist nicht endlich", "Recorded time range is not finite")
     );
-    let [start, end] = window.unwrap_or([first, last]);
+    let (start, end) = window.map_or((first, last), |[a, b]| channel.x.snap_window((a, b)));
     ensure!(
-        start >= first && end <= last,
+        start >= first && start <= end && end <= last,
         tr!(
             "Die Aufzeichnung deckt das angeforderte Zeitfenster nicht vollständig ab",
             "Recording does not cover the complete requested time window"
@@ -500,19 +490,28 @@ pub fn validate_window(channel: &Channel, window: Option<[f64; 2]>) -> Result<f6
     );
     validate_segment_coverage(channel, start, end)?;
     let mut minimum = f64::INFINITY;
+    let mut has_missing = false;
+    let mut previous = f64::NEG_INFINITY;
     for (index, &value) in channel.values.iter().enumerate() {
         let t = channel.x_at(index);
+        // Even positive uniform steps can collapse at a large time origin.
+        ensure!(
+            t > previous,
+            tr!("Zeitwerte müssen streng ansteigen", "Time samples must be strictly increasing")
+        );
+        previous = t;
         if t >= start && t <= end {
-            ensure!(
-                value.is_finite(),
-                tr!(
-                    "Das Zeitfenster enthält fehlende oder nicht endliche Messwerte",
-                    "Time window contains missing or non-finite samples"
-                )
-            );
+            has_missing |= !value.is_finite();
             minimum = minimum.min(value);
         }
     }
+    ensure!(
+        !has_missing,
+        tr!(
+            "Das Zeitfenster enthält fehlende oder nicht endliche Messwerte",
+            "Time window contains missing or non-finite samples"
+        )
+    );
     ensure!(
         minimum.is_finite(),
         tr!("Das Zeitfenster enthält keine Messwerte", "Time window contains no recorded samples")
@@ -702,6 +701,22 @@ mod tests {
                 .to_string()
                 .contains(tr!("streng ansteigen", "strictly increasing"))
         );
+    }
+
+    #[test]
+    fn decimal_window_checks_missing_samples_and_voltage_at_the_endpoint() {
+        let mut recording = channel("Supply", "mV", vec![12000.0, 12000.0, 12000.0, 9000.0]);
+        recording.x = XAxis::Uniform { dx: 0.1, x0: 0.0 };
+        let mut settings = example_profile().channels.remove(1);
+        settings.time_window_s = Some([0.0, 0.3]);
+        let (measurement, _) = observe(&recording, &settings).unwrap();
+        assert_eq!(measurement.voltage_min_v, Some(9.0));
+        recording.values[3] = f64::NAN;
+        assert!(validate_window(&recording, settings.time_window_s).is_err());
+        assert_eq!(validate_window(&recording, Some([0.0, 0.29999])).unwrap(), 12000.0);
+        recording.x = XAxis::Uniform { dx: 1e-9, x0: 1e12 };
+        recording.values.fill(1.0);
+        assert!(validate_window(&recording, None).is_err());
     }
 
     #[test]

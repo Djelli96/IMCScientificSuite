@@ -2,7 +2,7 @@
 use std::{
     fs::{self, File},
     io::{BufWriter, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use pyo3::{
@@ -11,7 +11,7 @@ use pyo3::{
     types::{PyDict, PyList, PyModule},
 };
 use scientific_suite::{
-    data::Dataset,
+    data::{Channel, Dataset},
     io::{
         self, Loaded,
         export::{self, ExportOptions},
@@ -20,6 +20,8 @@ use scientific_suite::{
 
 #[pyclass(module = "scientific_imc")]
 struct ImcFile {
+    // Exchange formats may retain a different, original source in the dataset.
+    input: PathBuf,
     dataset: Dataset,
 }
 
@@ -27,10 +29,19 @@ fn io_error(error: impl std::fmt::Display) -> PyErr {
     PyIOError::new_err(error.to_string())
 }
 
-fn load(path: &str) -> PyResult<Dataset> {
-    match io::load(Path::new(path)).map_err(io_error)? {
-        Loaded::Dataset(ds, _) => Ok(ds),
-        Loaded::Table(table) => table.to_dataset(&table.suggest_config()).map_err(io_error),
+impl ImcFile {
+    fn check_output(&self, path: &Path) -> PyResult<()> {
+        export::ensure_output_is_not_source(&self.input, path).map_err(io_error)?;
+        export::ensure_output_is_not_source(&self.dataset.source, path).map_err(io_error)
+    }
+
+    fn write_channel(&self, channel: &Channel, path: &Path, delimiter: char) -> PyResult<()> {
+        self.check_output(path)?;
+        let selected = Dataset {
+            channels: vec![channel.clone()],
+            ..Default::default()
+        };
+        write_text(&selected, path, delimiter)
     }
 }
 
@@ -38,11 +49,16 @@ fn load(path: &str) -> PyResult<Dataset> {
 impl ImcFile {
     #[new]
     fn new(path: &str) -> PyResult<Self> {
-        Ok(Self { dataset: load(path)? })
+        let input = fs::canonicalize(path).map_err(io_error)?;
+        let dataset = match io::load(Path::new(path)).map_err(io_error)? {
+            Loaded::Dataset(ds, _) => ds,
+            Loaded::Table(table) => table.to_dataset(&table.suggest_config()).map_err(io_error)?,
+        };
+        Ok(Self { input, dataset })
     }
 
     fn submit_file(&mut self, path: &str) -> PyResult<()> {
-        self.dataset = load(path)?;
+        *self = Self::new(path)?;
         Ok(())
     }
 
@@ -84,13 +100,12 @@ impl ImcFile {
 
     #[pyo3(signature = (channel, outputfile, delimiter=','))]
     fn print_channel(&self, channel: &str, outputfile: &str, delimiter: char) -> PyResult<()> {
-        let selected = self
-            .dataset
-            .find(channel)
-            .ok_or_else(|| PyValueError::new_err(format!("Unknown channel '{channel}'")))?;
-        let mut dataset = self.dataset.clone();
-        dataset.channels = vec![selected.clone()];
-        write_text(&dataset, Path::new(outputfile), delimiter)
+        let mut matches = self.dataset.channels.iter().filter(|item| item.name == channel);
+        let selected = matches.next().ok_or_else(|| PyValueError::new_err(format!("Unknown channel '{channel}'")))?;
+        if matches.next().is_some() {
+            return Err(PyValueError::new_err(format!("Ambiguous channel '{channel}'")));
+        }
+        self.write_channel(selected, Path::new(outputfile), delimiter)
     }
 
     #[pyo3(signature = (outputdir, delimiter=','))]
@@ -105,27 +120,25 @@ impl ImcFile {
                 .map(|c| if c.is_alphanumeric() || matches!(c, '_' | '-') { c } else { '_' })
                 .collect();
             let path = Path::new(outputdir).join(format!("{:03}_{name}.csv", index + 1));
-            let mut selected = self.dataset.clone();
-            selected.channels = vec![channel.clone()];
-            write_text(&selected, &path, delimiter)?;
+            self.write_channel(channel, &path, delimiter)?;
         }
         Ok(())
     }
 
     fn print_table(&self, outputfile: &str) -> PyResult<()> {
+        self.check_output(Path::new(outputfile))?;
         write_text(&self.dataset, Path::new(outputfile), '\t')
     }
 
     /// Write any suite export format, chosen by filename extension.
     fn export(&self, outputfile: &str) -> PyResult<()> {
         let output = Path::new(outputfile);
-        export::ensure_output_is_not_source(&self.dataset.source, output).map_err(io_error)?;
+        self.check_output(output)?;
         export::write_dataset(&self.dataset, output, &ExportOptions::default()).map_err(io_error)
     }
 }
 
 fn write_text(dataset: &Dataset, path: &Path, delimiter: char) -> PyResult<()> {
-    export::ensure_output_is_not_source(&dataset.source, path).map_err(io_error)?;
     io::write_atomic(path, |temp| {
         let mut output = BufWriter::new(File::create(temp)?);
         export::write_delimited(

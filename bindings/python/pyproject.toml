@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "scientific-imc"
-version = "0.9.5"
+version = "1.0.0"
 description = "Rust-native IMC/FAMOS and measurement import and export"
 requires-python = ">=3.10"
 

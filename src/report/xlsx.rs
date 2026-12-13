@@ -141,7 +141,7 @@ fn write_table(ws: &mut Worksheet, mut row: u32, t: &Table, f: &Formats) -> Resu
     Ok(row + 1)
 }
 
-fn write_data_block(ws: &mut Worksheet, sheet: &str, b: &DataBlock, f: &Formats, rows: Range<usize>) -> Result<(), XlsxError> {
+fn write_data_block(ws: &mut Worksheet, sheet: &str, b: &DataBlock, f: &Formats, rows: Range<usize>, include_plots: bool) -> Result<(), XlsxError> {
     ws.write_string_with_format(0, 0, &b.name, &f.title)?;
     let n = rows.len();
     for (c, (name, vals)) in b.columns.iter().enumerate() {
@@ -155,7 +155,10 @@ fn write_data_block(ws: &mut Worksheet, sheet: &str, b: &DataBlock, f: &Formats,
         }
     }
     ws.set_freeze_panes(3, 0)?;
-    if b.chart && b.columns.len() >= 2 && (2..=CHART_MAX_POINTS).contains(&n) {
+    if !include_plots || !b.chart {
+        return Ok(());
+    }
+    if b.columns.len() >= 2 && (2..=CHART_MAX_POINTS).contains(&n) {
         let mut chart = Chart::new(ChartType::ScatterStraight);
         let last = 2 + n as u32;
         for (c, (name, _)) in b.columns.iter().enumerate().skip(1) {
@@ -176,7 +179,7 @@ fn write_data_block(ws: &mut Worksheet, sheet: &str, b: &DataBlock, f: &Formats,
         }
         chart.set_width(860).set_height(460);
         ws.insert_chart(2, b.columns.len() as u16 + 1, &chart)?;
-    } else if b.chart && n > CHART_MAX_POINTS {
+    } else if n > CHART_MAX_POINTS {
         ws.write_string_with_format(
             1,
             0,
@@ -300,7 +303,7 @@ pub fn render(data: &ReportData, composed: &Composed) -> Result<Vec<u8>> {
                 } else {
                     tr_fmt!("Daten: {}", "Data: {}", b.name)
                 };
-                write_data_block(ws, &dname, b, &f, rows)?;
+                write_data_block(ws, &dname, b, &f, rows, data.options.include_plots)?;
                 listing.push((dname, description));
             }
         }
@@ -476,7 +479,7 @@ mod tests {
             let name = format!("Block {index}");
             let sheet = workbook.add_worksheet();
             sheet.set_name(&name).unwrap();
-            write_data_block(sheet, &name, &data, &f, window).unwrap();
+            write_data_block(sheet, &name, &data, &f, window, true).unwrap();
         }
         let mut workbook = Xlsx::new(Cursor::new(workbook.save_to_buffer().unwrap())).unwrap();
         assert_eq!(workbook.worksheet_range("Block 0").unwrap().get_value((4, 0)), Some(&Data::Float(2.0)));
@@ -486,6 +489,30 @@ mod tests {
     use super::*;
     use crate::data::{Channel, XAxis};
     use crate::report::{AnalysisOutput, document::compose};
+
+    #[test]
+    fn excluding_charts_omits_native_excel_charts_but_keeps_their_data() {
+        let mut section = AnalysisOutput::new("Analyse", "Werte", "");
+        section.data.push(DataBlock {
+            name: "XY".into(),
+            columns: vec![("X".into(), vec![0.0, 1.0]), ("Y".into(), vec![1.0, 2.0])],
+            chart: true,
+            log_y: false,
+        });
+        let mut data = ReportData {
+            sections: vec![section],
+            ..Default::default()
+        };
+        for include in [false, true] {
+            data.options.include_plots = include;
+            let bytes = render(&data, &compose(&data).unwrap()).unwrap();
+            let archive = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
+            assert_eq!(archive.file_names_raw().any(|name| name.starts_with(b"xl/charts/")), include);
+            let mut workbook = Xlsx::new(Cursor::new(&bytes)).unwrap();
+            let sheet = workbook.worksheet_range("01 Daten XY").unwrap();
+            assert_eq!(sheet.get_value((4, 1)), Some(&Data::Float(2.0)));
+        }
+    }
 
     #[test]
     fn overview_footer_follows_all_listed_sheets() {

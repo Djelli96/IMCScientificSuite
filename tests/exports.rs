@@ -318,6 +318,35 @@ fn cli_batch_filters_inputs_lists_metadata_and_protects_existing_files() {
 }
 
 #[test]
+fn per_channel_overwrite_preserves_distinct_case_variants() {
+    let temp = TempDir::new();
+    let input = temp.0.join("pulse.json");
+    let mut ds = dataset();
+    ds.channels[0].name = "Current".into();
+    let mut second = ds.channels[0].clone();
+    second.name = "current".into();
+    second.values[1] = 12.0;
+    ds.channels.push(second);
+    export::write_dataset(&ds, &input, &ExportOptions::default()).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_imc_convert"))
+        .arg(&input)
+        .args(["--per-channel", "--format", "json", "--overwrite", "--status-json", "--output"])
+        .arg(temp.0.join("out"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let paths = report["outputs"].as_array().unwrap();
+    assert_eq!(paths.len(), ds.channels.len());
+    for (entry, expected) in paths.iter().zip(&ds.channels) {
+        let actual = export::read_json(std::path::Path::new(entry["path"].as_str().unwrap())).unwrap();
+        assert_eq!(actual.channels[0].name, expected.name);
+        assert_eq!(actual.channels[0].values, expected.values);
+    }
+}
+
+#[test]
 fn cli_batch_status_preserves_partial_success_and_checks_without_outputs() {
     let temp = TempDir::new();
     let broken = temp.0.join("a-broken.json");
@@ -481,7 +510,7 @@ fn inspection_reports_values_and_block_offsets_and_fails_strict_on_warnings() {
     let inspect = || {
         Command::new(env!("CARGO_BIN_EXE_imc-info"))
             .arg(&input)
-            .args(["--strict", "--json", "--keys", "--values", "1"])
+            .args(["--strict", "--json", "--keys", "--quality", "--values", "1"])
             .output()
             .unwrap()
     };
@@ -491,6 +520,7 @@ fn inspection_reports_values_and_block_offsets_and_fails_strict_on_warnings() {
     assert_eq!(report["schema_version"], 1);
     assert_eq!(report["status"], "ok");
     assert_eq!(report["format"], "imc2");
+    assert_eq!(report["quality"]["source"], report["source"]);
     assert_eq!(report["blocks"][0]["id"], "CF");
     assert_eq!(report["blocks"][0]["byte_offset"], 0);
     assert_eq!(report["channels"][0]["min"], -2.0);

@@ -34,14 +34,27 @@ struct Grid {
     length: usize,
 }
 
+// Subtracting timestamps near a large origin (e.g. Unix seconds) loses
+// precision. Snap only round-off-equivalent points before ceil/floor.
+fn grid_position(time: f64, start: f64, step: f64) -> f64 {
+    let position = (time - start) / step;
+    let nearest = position.round();
+    let rounding = time.abs().max(start.abs()) * f64::EPSILON * 4.0 / step;
+    if start + nearest * step == time || (position - nearest).abs() <= (1e-8 + rounding).min(1e-3) {
+        nearest
+    } else {
+        position
+    }
+}
+
 impl Grid {
     fn time(&self, index: usize) -> f64 {
         self.start + index as f64 * self.step
     }
 
     fn indexes(&self, start: f64, end: f64) -> Range<usize> {
-        let start = ((start - self.start) / self.step - 1e-8).ceil().max(0.0) as usize;
-        let end = (((end - self.start) / self.step + 1e-8).floor() as isize).saturating_add(1).max(0) as usize;
+        let start = grid_position(start, self.start, self.step).ceil().max(0.0) as usize;
+        let end = (grid_position(end, self.start, self.step).floor() as isize).saturating_add(1).max(0) as usize;
         start.min(self.length)..end.min(self.length)
     }
 }
@@ -92,8 +105,8 @@ pub fn resample(source: &Channel, settings: Settings, reference: Option<&Channel
         step.is_finite() && step > 0.0 && step.recip().is_finite() && origin.is_finite(),
         tr!("Ungültiges Ziel-Zeitraster", "Invalid target time grid")
     );
-    let first = ((lower - origin) / step - 1e-8).ceil();
-    let last = ((upper - origin) / step + 1e-8).floor();
+    let first = grid_position(lower, origin, step).ceil();
+    let last = grid_position(upper, origin, step).floor();
     let length = last - first + 1.0;
     ensure!(
         length.is_finite() && length >= 2.0,
@@ -128,16 +141,12 @@ pub fn resample(source: &Channel, settings: Settings, reference: Option<&Channel
     let mut segments: Vec<Segment> = Vec::new();
     let mut cutoff = None;
     let mut short_blocks = 0;
-    let range = grid.start..=last_time;
 
     for block in finite_blocks(source, &times, settings.max_gap_s)? {
         let x = &times[block.clone()];
         let y = &source.values[block];
         let first = x[0];
         let last = x[x.len() - 1];
-        if first > *range.end() || last < *range.start() {
-            continue;
-        }
         let mut target = grid.indexes(first, last);
         // A grid point can be round-off-equivalent to both sides of a
         // boundary. Never count that point in two segments.
@@ -148,12 +157,19 @@ pub fn resample(source: &Channel, settings: Settings, reference: Option<&Channel
             continue;
         }
 
-        let min_step = x.windows(2).map(|pair| pair[1] - pair[0]).reduce(f64::min);
-        let y = if min_step.is_some_and(|min_step| step > min_step * (1.0 + STEP_TOLERANCE)) {
-            let input_step = uniform_step(x).context(tr!(
-                "Ein ungleichmäßiger Eingangsblock kann nicht mit einem äquidistanten Anti-Aliasing-Filter heruntergetaktet werden",
-                "Cannot downsample a nonuniform input block with a uniform anti-aliasing filter"
-            ))?;
+        // Use the recorded interval when available. Computing the shortest
+        // interval from large absolute times can spuriously trigger filtering.
+        let downsample = match source.x {
+            XAxis::Uniform { dx, .. } if x.len() > 1 && step > dx * (1.0 + STEP_TOLERANCE) => Some(dx),
+            XAxis::Explicit(_) if x.windows(2).any(|pair| step - (pair[1] - pair[0]) > interval_tolerance(pair, step)) => {
+                Some(uniform_step(x).context(tr!(
+                    "Ein ungleichmäßiger Eingangsblock kann nicht mit einem äquidistanten Anti-Aliasing-Filter heruntergetaktet werden",
+                    "Cannot downsample a nonuniform input block with a uniform anti-aliasing filter"
+                ))?)
+            }
+            _ => None,
+        };
+        let y = if let Some(input_step) = downsample {
             if y.len() <= FILTER_PADDING {
                 short_blocks += 1;
                 continue;
@@ -259,17 +275,15 @@ fn time_coordinates(channel: &Channel) -> Result<Vec<f64>> {
     Ok(time)
 }
 
+fn interval_tolerance(pair: &[f64], step: f64) -> f64 {
+    step * STEP_TOLERANCE + pair[0].abs().max(pair[1].abs()) * f64::EPSILON * 4.0
+}
+
 fn uniform_step(x: &[f64]) -> Option<f64> {
     let first = x.first()?;
     let last = x.last()?;
     let step = (last - first) / (x.len() - 1) as f64;
-    (step.is_finite()
-        && step > 0.0
-        && x.windows(2).all(|pair| {
-            let tolerance = step * STEP_TOLERANCE + pair[0].abs().max(pair[1].abs()) * f64::EPSILON * 4.0;
-            ((pair[1] - pair[0]) - step).abs() <= tolerance
-        }))
-    .then_some(step)
+    (step.is_finite() && step > 0.0 && x.windows(2).all(|pair| ((pair[1] - pair[0]) - step).abs() <= interval_tolerance(pair, step))).then_some(step)
 }
 
 fn finite_blocks(source: &Channel, times: &[f64], max_gap_s: Option<f64>) -> Result<Vec<Range<usize>>> {
@@ -359,6 +373,33 @@ mod tests {
         assert_eq!(result.channel.metadata.segments.len(), 2);
         assert!(super::super::Signal::from_channel(&result.channel, None).is_err());
         assert!(super::super::Signal::from_channel(&result.channel.extract_segment(1).unwrap(), None).is_ok());
+    }
+
+    #[test]
+    fn equal_rate_at_large_time_origin_preserves_endpoints_and_gaps() {
+        let x0 = 1_700_000_000.0;
+        let dx = 0.001;
+        let mut source = test_channel(XAxis::Uniform { dx, x0 }, vec![1.0, 2.0, f64::NAN, 4.0, 5.0]);
+        for axis in [source.x.clone(), XAxis::Explicit(source.x_values())] {
+            source.x = axis;
+            let result = resample(
+                &source,
+                Settings {
+                    rate_hz: 1000.0,
+                    max_gap_s: None,
+                },
+                None,
+            )
+            .unwrap();
+            assert_eq!(result.channel.len(), 5);
+            assert_eq!(result.channel.x_at(4), x0 + 4.0 * dx);
+            assert_eq!(&result.channel.values[..2], &[1.0, 2.0]);
+            assert!(result.channel.values[2].is_nan());
+            assert_eq!(&result.channel.values[3..], &[4.0, 5.0]);
+            assert_eq!(result.channel.metadata.segments.len(), 2);
+            assert_eq!(result.antialias_cutoff_hz, None);
+            assert_eq!(result.short_blocks, 0);
+        }
     }
 
     #[test]

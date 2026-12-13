@@ -46,7 +46,7 @@ pub fn spectrum(x: &[f64], fs: f64, window: Window, n_harmonics: usize) -> Spect
     };
     // Frequenz per Parabel-Interpolation verfeinern (Auflösung besser als df)
     let df = fs / n as f64;
-    let f0 = refine_peak(&amp, k) * df;
+    let f0 = if amp[k] > 0.0 { refine_peak(&amp, k) * df } else { f64::NAN };
     let harmonics = harmonics(&freq, &amp, f0, n_harmonics, 0.03, df);
     Spectrum {
         dominant_freq: f0,
@@ -65,28 +65,48 @@ fn refine_peak(a: &[f64], k: usize) -> f64 {
     }
     let (l, c, r) = (a[k - 1], a[k], a[k + 1]);
     let d = l - 2.0 * c + r;
-    if d.abs() < 1e-300 { k as f64 } else { k as f64 + 0.5 * (l - r) / d }
+    if c < l || c < r || d.abs() < 1e-300 {
+        k as f64
+    } else {
+        k as f64 + 0.5 * (l - r) / d
+    }
 }
 
 pub fn harmonics(freq: &[f64], amp: &[f64], f0: f64, n: usize, tol: f64, df: f64) -> Vec<Harmonic> {
     let mut out = Vec::new();
-    if f0 <= 0.0 || amp.len() < 2 {
+    if n == 0 || !f0.is_finite() || f0 <= 0.0 || !df.is_finite() || df <= 0.0 || amp.len() < 2 || amp.len() != freq.len() {
         return out;
     }
-    let a0 = amp[(1..amp.len()).max_by(|&a, &b| amp[a].total_cmp(&amp[b])).unwrap()];
-    for order in 2..=n + 1 {
+    // Bei explizit vorgegebener Grundfrequenz kann eine Oberwelle stärker sein.
+    let right = freq.partition_point(|&f| f < f0).clamp(1, freq.len() - 1);
+    let fundamental = if right > 1 && (freq[right - 1] - f0).abs() < (freq[right] - f0).abs() {
+        right - 1
+    } else {
+        right
+    };
+    let a0 = amp[fundamental];
+    if !a0.is_finite() || a0 <= 0.0 {
+        return out;
+    }
+    let highest = freq[freq.len() - 1];
+    for order in 2..=n.saturating_add(1) {
         let target = f0 * order as f64;
-        let win = (target * tol).max(2.0 * df);
-        let best = freq
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| (**f - target).abs() <= win)
-            .max_by(|a, b| amp[a.0].total_cmp(&amp[b.0]));
-        if let Some((i, f)) = best {
+        if target > highest + highest.abs() * 4.0 * f64::EPSILON {
+            break;
+        }
+        // Keine Spektrallinie zweimal zählen, auch bei wenigen Perioden
+        // im Fenster oder bei überlappenden Toleranzbändern hoher Ordnungen.
+        let win = (target * tol).max(2.0 * df).min(f0 / 2.0);
+        let start = freq.partition_point(|&f| f < target - win);
+        let end = freq.partition_point(|&f| f <= target + win);
+        let best = (start..end)
+            .filter(|&i| i != fundamental && (freq[i] - target).abs() < f0 / 2.0)
+            .max_by(|&a, &b| amp[a].total_cmp(&amp[b]));
+        if let Some(i) = best {
             out.push(Harmonic {
                 order,
                 expected: target,
-                measured: *f,
+                measured: freq[i],
                 amplitude: amp[i],
                 relative: amp[i] / a0,
             });
@@ -170,19 +190,36 @@ pub fn fft_analysis(sig: &Signal, window: Window, n_harmonics: usize) -> Result<
 }
 
 pub fn psd_analysis(sig: &Signal, nperseg: usize, window: Window) -> AnalysisOutput {
-    let p = spectral::welch(&sig.values, sig.fs, nperseg, window);
+    psd_analysis_with_overlap(sig, nperseg, window, 50.0)
+}
+
+pub fn psd_analysis_with_overlap(sig: &Signal, nperseg: usize, window: Window, overlap_pct: f64) -> AnalysisOutput {
+    let nperseg = spectral::segment_length(sig.values.len(), nperseg);
+    let noverlap = ((nperseg as f64 * overlap_pct / 100.0) as usize).min(nperseg - 1);
+    let p = spectral::welch_with_overlap(&sig.values, sig.fs, nperseg, window, noverlap);
     let mut out = AnalysisOutput::new(
         tr!("Frequenzbereich", "Frequency domain"),
         tr!("Leistungsdichtespektrum (Welch)", "Power spectral density (Welch)"),
         sig.label(),
     );
-    let df = if p.freq.len() > 1 { p.freq[1] - p.freq[0] } else { 0.0 };
+    if p.nperseg == 0 {
+        out.summary
+            .push(tr!("Für die PSD sind mindestens vier Werte erforderlich", "The PSD requires at least four samples").into());
+        return out;
+    }
+    let df = p.freq[1] - p.freq[0];
     let total: f64 = p.psd.iter().sum::<f64>() * df;
     let u = sig.unit_or("–");
     out.tables.push(Table::key_values(
         "PSD",
         vec![
             (tr!("Segmentlänge", "Segment length"), p.nperseg.into(), tr!("Werte", "Samples")),
+            (tr!("Überlappung", "Overlap"), (100.0 * noverlap as f64 / nperseg as f64).into(), "%"),
+            (
+                tr!("Segmente", "Segments"),
+                (1 + (sig.values.len() - nperseg) / (nperseg - noverlap)).into(),
+                "",
+            ),
             (tr!("Frequenzauflösung Δf", "Frequency resolution Δf"), df.into(), "Hz"),
             (
                 tr!("Gesamt-RMS aus PSD (ohne DC)", "Total RMS from PSD (excluding DC)"),
@@ -308,6 +345,31 @@ mod tests {
     use std::f64::consts::PI;
 
     #[test]
+    fn welch_uses_selected_overlap_and_reports_actual_segments() {
+        let sig = Signal {
+            name: "Step".into(),
+            unit: "V".into(),
+            values: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            fs: 4.0,
+            t0: 0.0,
+            processing: None,
+        };
+        let separate = psd_analysis_with_overlap(&sig, 4, Window::Rectangular, 0.0);
+        assert_eq!(separate.tables[0].rows[2][1], Value::Int(2));
+        assert!(separate.data[0].columns[1].1.iter().all(|&p| p == 0.0));
+
+        // Only the middle segment crosses the step. Its variance is 1/4.
+        let overlapping = psd_analysis(&sig, 4, Window::Rectangular);
+        assert_eq!(overlapping.tables[0].rows[1][1], Value::Num(50.0));
+        assert_eq!(overlapping.tables[0].rows[2][1], Value::Int(3));
+        assert!((overlapping.data[0].columns[1].1[1] - 1.0 / 12.0).abs() < 1e-12);
+
+        let shortened = psd_analysis_with_overlap(&sig, 64, Window::Hann, 70.0);
+        assert_eq!(shortened.tables[0].rows[1][1], Value::Num(62.5));
+        assert_eq!(shortened.tables[0].rows[2][1], Value::Int(1));
+    }
+
+    #[test]
     fn fft_output_uses_english_labels_and_summary() {
         std::thread::spawn(|| {
             crate::locale::Language::English.set();
@@ -344,8 +406,36 @@ mod tests {
         };
         let report = fft_analysis(&signal, Window::Hann, 5).unwrap();
         assert!(report.summary[0].contains(tr!(") – %", ") –%")));
+        assert!(report.tables[1].rows.is_empty());
+        let dc = spectrum(&[0.1; 128], 128.0, Window::Hann, 5);
+        assert!(dc.dominant_freq.is_nan());
+        assert_eq!(dc.dominant_amp, 0.0);
+        assert!(dc.harmonics.is_empty());
         signal.values.truncate(3);
         assert!(fft_analysis(&signal, Window::Hann, 5).is_err());
+    }
+
+    #[test]
+    fn short_fft_never_counts_fundamental_or_reuses_bins_for_harmonics() {
+        let x: Vec<_> = (0..16)
+            .map(|i| {
+                let phase = 2.0 * PI * i as f64 / 8.0;
+                phase.sin() + 0.2 * (2.0 * phase).sin()
+            })
+            .collect();
+        let sp = spectrum(&x, 16.0, Window::Rectangular, 20);
+        assert_eq!(sp.harmonics.len(), 3);
+        assert!((sp.harmonics[0].relative - 0.2).abs() < 1e-12);
+        assert!(sp.harmonics[1..].iter().all(|h| h.relative < 1e-12));
+        assert!(sp.harmonics.windows(2).all(|pair| pair[0].measured < pair[1].measured));
+    }
+
+    #[test]
+    fn explicit_fundamental_is_the_reference_even_if_the_second_harmonic_is_stronger() {
+        let harmonics = harmonics(&[0.0, 1.0, 2.0, 3.0], &[0.0, 2.0, 5.0, 1.0], 1.0, 4, 0.03, 1.0);
+        assert_eq!(harmonics.len(), 2);
+        assert_eq!(harmonics[0].relative, 2.5);
+        assert_eq!(harmonics[1].relative, 0.5);
     }
 
     #[test]

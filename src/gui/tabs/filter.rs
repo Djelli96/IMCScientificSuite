@@ -6,7 +6,7 @@ use eframe::egui;
 use super::{combo, int, log_err, num, primary, run_tip, section};
 use crate::analysis::uncertainty::{Distribution, TypeB};
 use crate::analysis::{anomaly, quality, resampling, uncertainty};
-use crate::data::{Channel, Derivation, DerivationOperation};
+use crate::data::{Channel, Derivation, DerivationOperation, XAxis};
 use crate::dsp::decimate_minmax;
 use crate::dsp::filter::{FilterKind, FilterSpec};
 use crate::gui::app::App;
@@ -59,7 +59,16 @@ fn span(v: &[f64]) -> f64 {
 }
 
 /// Filtert einen Kanal und liefert den neuen Kanal samt Vergleich.
-pub fn filter_channel(ch: &Channel, fs: f64, spec: &FilterSpec) -> anyhow::Result<(Channel, AnalysisOutput)> {
+fn filter_channel(ch: &Channel, rate_override: Option<f64>, spec: &FilterSpec) -> anyhow::Result<(Channel, AnalysisOutput)> {
+    crate::analysis::Signal::validate_time_axis(ch, rate_override.is_some())?;
+    let fs = rate_override.or_else(|| ch.sample_rate()).ok_or_else(|| {
+        anyhow::anyhow!(tr_fmt!(
+            "Kanal '{}': Abtastrate unbekannt. Bitte links die manuelle Abtastrate setzen.",
+            "Channel '{}': unknown sample rate. Set the manual sample rate on the left.",
+            ch.name
+        ))
+    })?;
+    anyhow::ensure!(fs.is_finite() && fs > 0.0, tr_fmt!("Ungültige Abtastrate {fs}", "Invalid sampling rate {fs}"));
     if spec.kind.uses_frequency() {
         let nyq = fs / 2.0;
         anyhow::ensure!(
@@ -94,7 +103,19 @@ pub fn filter_channel(ch: &Channel, fs: f64, spec: &FilterSpec) -> anyhow::Resul
         }
     }
     let desc = spec.describe();
-    let mut metadata = ch.metadata.for_derived_channel(true);
+    // A manual rate replaces the sample intervals, including for follow-up
+    // analyses of the derived channel and the comparison plot.
+    let axis = if rate_override.is_some() {
+        let x0 = ch.x_at(0);
+        anyhow::ensure!(
+            x0.is_finite() && (x0 + ch.len().saturating_sub(1) as f64 / fs).is_finite(),
+            tr!("Ungültige Zeitachse", "Invalid time axis")
+        );
+        XAxis::Uniform { dx: fs.recip(), x0 }
+    } else {
+        ch.x.clone()
+    };
+    let mut metadata = ch.metadata.for_derived_channel(ch.x_is_time && axis == ch.x);
     metadata.derivation = Some(Derivation::new(
         vec![ch.name.clone()],
         DerivationOperation::Filter {
@@ -107,10 +128,10 @@ pub fn filter_channel(ch: &Channel, fs: f64, spec: &FilterSpec) -> anyhow::Resul
         unit: ch.unit.clone(),
         comment: tr_fmt!("gefiltert: {desc} (aus „{}“)", "filtered: {desc} (from “{}”)", ch.name),
         values: y,
-        x: ch.x.clone(),
-        x_is_time: ch.x_is_time,
-        x_unit: ch.x_unit.clone(),
-        source_x_unit: ch.source_x_unit.clone(),
+        x: axis,
+        x_is_time: true,
+        x_unit: "s".into(),
+        source_x_unit: if rate_override.is_some() { "s".into() } else { ch.source_x_unit.clone() },
         metadata,
     };
     let mut out = AnalysisOutput::new(tr!("Signalaufbereitung", "Signal conditioning"), format!("Filter: {desc}"), ch.label());
@@ -157,17 +178,16 @@ pub fn filter_channel(ch: &Channel, fs: f64, spec: &FilterSpec) -> anyhow::Resul
             "Interpolated {gaps} missing values for filtering. The result still marks those samples as missing."
         ));
     }
-    let x = ch.x_values();
+    if rate_override.is_some() {
+        out.summary
+            .push(tr_fmt!("Abtastrate manuell überschrieben: {fs} Hz", "Sample rate manually overridden: {fs} Hz"));
+    }
+    let x = new.x_values();
     let (xa, ya) = decimate_minmax(&x, &ch.values, 4000);
     let (xb, yb) = decimate_minmax(&x, &new.values, 4000);
-    let x_label = if ch.x_is_time {
-        tr!("Zeit [s]", "Time [s]").to_string()
-    } else {
-        format!("x [{}]", ch.x_unit)
-    };
     out.plots.push(PlotSpec::xy(
         tr_fmt!("Vergleich – {}", "Comparison – {}", ch.name),
-        x_label,
+        tr!("Zeit [s]", "Time [s]"),
         if u.is_empty() { "Amplitude".to_string() } else { format!("Amplitude [{u}]") },
         vec![Series::line("Original", xa, ya), Series::line(tr!("gefiltert", "Filtered"), xb, yb)],
     ));
@@ -333,48 +353,14 @@ pub fn params(ui: &mut egui::Ui, app: &mut App) {
 
 fn filter_action(app: &mut App) {
     let Some(data) = app.state.active_data() else { return };
-    let Some(ch) = data.ds.channels.get(app.state.primary).cloned() else {
-        return;
-    };
+    let dataset = data.ds.clone();
+    let index = app.state.primary;
+    let Some(ch) = dataset.channels.get(index) else { return };
     let revision = data.revision.clone();
-    let Some(fs) = app.state.fs_override().or(ch.sample_rate()) else {
-        log_err(
-            app,
-            anyhow::anyhow!(
-                "{}",
-                tr_fmt!(
-                    "Kanal '{}': Abtastrate unbekannt – bitte links „Abtastrate überschreiben“ setzen",
-                    "Channel '{}': unknown sample rate. Set “Override sample rate” on the left.",
-                    ch.name
-                )
-            ),
-        );
-        return;
-    };
-    if let Err(error) = crate::analysis::Signal::validate_time_axis(&ch, app.state.fs_override().is_some()) {
-        log_err(app, error);
-        return;
-    }
-    if ch.sampling_irregularity() > 0.01 && app.state.p.filter.kind.uses_frequency() {
-        app.state.log(
-            crate::gui::state::LogLevel::Warn,
-            tr_fmt!(
-                "Kanal '{}' ist ungleichmäßig abgetastet – Filter rechnet mit der mittleren Abtastrate {} Hz",
-                "Channel '{}' is sampled irregularly. The filter uses the estimated sample rate of {} Hz.",
-                ch.name,
-                fmt_num(fs)
-            ),
-        );
-    }
     let spec = app.state.p.filter.clone();
-    let overridden = app.state.fs_override().is_some();
+    let rate_override = app.state.fs_override();
     app.spawn_analysis(tr_fmt!("Filter {}", "Filter {}", ch.name), move || {
-        let (channel, mut result) = filter_channel(&ch, fs, &spec)?;
-        if overridden {
-            result
-                .summary
-                .push(tr_fmt!("Abtastrate manuell überschrieben: {fs} Hz", "Sample rate manually overridden: {fs} Hz"));
-        }
+        let (channel, result) = filter_channel(&dataset.channels[index], rate_override, &spec)?;
         Ok(Output::NewChannel {
             revision,
             channel: Box::new(channel),
@@ -448,8 +434,43 @@ fn resampling_action(app: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data::XAxis;
     use crate::locale::Language;
+
+    #[test]
+    fn manual_filter_rate_applies_to_the_channel_and_both_plot_series() {
+        let mut ch = Channel {
+            name: "U".into(),
+            unit: "V".into(),
+            comment: String::new(),
+            values: vec![0.0, 1.0, 2.0, 3.0, 4.0],
+            x: XAxis::Explicit(vec![2.0, 2.5, 3.0, 8.0, 8.5]),
+            x_is_time: true,
+            x_unit: "s".into(),
+            source_x_unit: "ms".into(),
+            metadata: Default::default(),
+        };
+        ch.metadata.segments.push(crate::data::Segment {
+            start: 3,
+            len: 2,
+            x0: 8.0,
+            add_time: 0.0,
+        });
+        let spec = FilterSpec {
+            kind: FilterKind::MovingAverage,
+            order: 3,
+            ..Default::default()
+        };
+        assert!(filter_channel(&ch, None, &spec).is_err());
+        let (new, report) = filter_channel(&ch, Some(4.0), &spec).unwrap();
+        let expected = [2.0, 2.25, 2.5, 2.75, 3.0];
+        assert_eq!(new.sample_rate(), Some(4.0));
+        assert_eq!(new.x_values(), expected);
+        assert_eq!(ch.x_at(3), 8.0);
+        assert!(new.metadata.segments.is_empty());
+        let PlotSpec::Xy { series, .. } = &report.plots[0] else { panic!() };
+        assert_eq!(series[0].x, expected);
+        assert_eq!(series[1].x, expected);
+    }
 
     #[test]
     fn gaps_are_bridged_and_restored() {
@@ -487,7 +508,7 @@ mod tests {
             f1: 20.0,
             ..Default::default()
         };
-        let (new, out) = filter_channel(&ch, fs, &spec).unwrap();
+        let (new, out) = filter_channel(&ch, None, &spec).unwrap();
         assert_eq!(new.metadata.trigger_time, ch.metadata.trigger_time);
         assert_eq!(new.metadata.group, 9);
         assert_eq!(new.metadata.segments.len(), 1);
@@ -505,7 +526,7 @@ mod tests {
             scope
                 .spawn(|| {
                     Language::English.set();
-                    let (new, out) = filter_channel(&ch, fs, &spec).unwrap();
+                    let (new, out) = filter_channel(&ch, None, &spec).unwrap();
                     assert!(new.is_derived());
                     assert_eq!(new.name, "a filtered");
                     assert_eq!(out.tables[0].title, "Filter effect");
@@ -513,6 +534,6 @@ mod tests {
                 .join()
                 .unwrap();
         });
-        assert!(filter_channel(&ch, fs, &FilterSpec { f1: 600.0, ..spec }).is_err());
+        assert!(filter_channel(&ch, None, &FilterSpec { f1: 600.0, ..spec }).is_err());
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "scientific_suite"
-version = "0.9.5"
+version = "1.0.0"
 edition = "2024"
 default-run = "scientific_suite"
 description = "Didi's Scientific IMC Suite – Auswertung von imc-Messdaten: RAW-Import, Signalanalyse und Berichte (PDF/DOCX/PPTX/XLSX)"
@@ -43,7 +43,7 @@ rustfft = "6.4.1"
 thiserror = "2.0.21"
 zip = "9.9.0"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.11.3"
 tempfile = "3.27.0"
 hdf5 = { package = "hdf5-metno", version = "0.15.3", features = ["static", "zlib"] }

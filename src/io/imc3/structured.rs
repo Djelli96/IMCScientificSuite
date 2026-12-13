@@ -769,7 +769,7 @@ fn read_axis(
     }
 
     let (dx, x0) = desc.uniform_axis(time_scale, count)?;
-    let interval = if let Some((start, end)) = window {
+    let interval = if let Some((start, end)) = window.map(|range| XAxis::Uniform { dx, x0 }.snap_window(range)) {
         partition_point(count, |i| uniform_x(dx, x0, i) < start)..partition_point(count, |i| uniform_x(dx, x0, i) <= end)
     } else {
         0..count

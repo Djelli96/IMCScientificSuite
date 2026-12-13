@@ -22,7 +22,6 @@ pub struct App {
     pub(super) curve_cache: super::curve::CurveCache,
     pub ctx: egui::Context,
     show_log: bool,
-    last_analysis_job: Option<u64>,
     acceptance: super::acceptance::AcceptanceDialog,
     preview: super::preview::PreviewDialog,
     import_selection: Option<super::selective_import::ImportDialog>,
@@ -59,7 +58,6 @@ impl App {
             curve_cache: Default::default(),
             ctx,
             show_log: false,
-            last_analysis_job: None,
             acceptance: Default::default(),
             preview: Default::default(),
             import_selection: None,
@@ -78,7 +76,8 @@ impl App {
     }
 
     pub fn spawn_analysis(&mut self, title: impl Into<String>, job: impl FnOnce() -> Result<Output> + Send + 'static) {
-        self.last_analysis_job = Some(self.worker.spawn(&self.ctx, title, job));
+        self.state.invalidate_analysis();
+        self.state.last_analysis_job = Some(self.worker.spawn(&self.ctx, title, job));
     }
 
     pub fn spawn(&mut self, title: impl Into<String>, job: impl FnOnce() -> Result<Output> + Send + 'static) {
@@ -112,6 +111,7 @@ impl App {
         self.spawn(tr_fmt!("Lade {name}", "Loading {name}"), move || {
             let data = match io::load(&path)? {
                 Loaded::Dataset(ds, reports) => LoadedData {
+                    path,
                     ds: Arc::new(ds),
                     revision: Arc::new(()),
                     reports,
@@ -136,6 +136,7 @@ impl App {
                         result => result?,
                     };
                     LoadedData {
+                        path,
                         ds: Arc::new(ds),
                         revision: Arc::new(()),
                         reports: vec![],
@@ -149,14 +150,9 @@ impl App {
     }
 
     pub fn load_demo(&mut self) {
-        let path = std::env::temp_dir().join("Didi_Demo_Pruefstand.raw");
-        match std::fs::write(&path, crate::demo::demo_raw()) {
-            Ok(()) => self.load_path(path),
-            Err(e) => self.state.log(
-                LogLevel::Error,
-                tr_fmt!("Beispieldatei konnte nicht geschrieben werden: {e}", "Could not write the sample file: {e}"),
-            ),
-        }
+        self.spawn(tr!("Beispielmessung laden", "Load sample data"), || {
+            Ok(Output::Loaded(Box::new(LoadedData::demo()?)))
+        });
     }
 
     fn preview_imc3(&mut self) {
@@ -179,6 +175,7 @@ impl App {
         self.spawn(tr!("IMC3-Auswahl laden", "Loading IMC3 selection"), move || {
             let (ds, reports) = io::imc3::read_selected_file(&choice.path, &choice.names, choice.time_window_s)?;
             Ok(Output::Loaded(Box::new(LoadedData {
+                path: choice.path,
                 ds: Arc::new(ds),
                 revision: Arc::new(()),
                 reports,
@@ -226,7 +223,7 @@ impl App {
                         tr_fmt!(
                             "Geladen{took}: {} – {} ({} {})",
                             "Loaded{took}: {} – {} ({} {})",
-                            ds.source.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
+                            d.path.file_name().unwrap_or_default().to_string_lossy(),
                             ds.format,
                             ds.channels.len(),
                             if ds.channels.len() == 1 {
@@ -292,7 +289,12 @@ impl App {
     }
 
     fn accepts_analysis(&self, job_id: u64, revision: &Arc<()>) -> bool {
-        is_current_analysis(self.last_analysis_job, self.state.active_data().map(|data| &data.revision), job_id, revision)
+        is_current_analysis(
+            self.state.last_analysis_job,
+            self.state.active_data().map(|data| &data.revision),
+            job_id,
+            revision,
+        )
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
@@ -426,11 +428,11 @@ impl App {
         let mut select = None;
         egui::ScrollArea::vertical().id_salt("measurement-list").max_height(140.0).show(ui, |ui| {
             for (i, file) in st.files.iter().enumerate() {
-                let name = file.ds.source.file_name().unwrap_or_default().to_string_lossy();
+                let name = file.path.file_name().unwrap_or_default().to_string_lossy();
                 ui.horizontal(|ui| {
                     if ui
                         .selectable_label(st.active == Some(i), name)
-                        .on_hover_text(file.ds.source.display().to_string())
+                        .on_hover_text(file.path.display().to_string())
                         .clicked()
                         && st.active != Some(i)
                     {
@@ -546,9 +548,13 @@ impl App {
                 if !ch.comment.is_empty() {
                     ui.label(&ch.comment);
                 }
+                let rate = st.fs_override();
                 ui.checkbox(&mut st.fs_override_on, tr!("Abtastrate manuell", "Manual sample rate"));
                 if st.fs_override_on {
                     ui.add(egui::DragValue::new(&mut st.fs_override).range(0.001..=1e9).suffix(" Hz"));
+                }
+                if st.fs_override() != rate {
+                    st.invalidate_analysis();
                 }
             });
         }
@@ -629,17 +635,13 @@ impl eframe::App for App {
                 }
                 if self.state.tab == Tab::Data && self.state.active.is_some() {
                     ui.separator();
-                    if ui.button(tr!("Stromstoß / Peak", "Current pulse / peak")).clicked()
-                        && let Some(ds) = self.state.dataset()
-                        && let Some(ch) = ds.channels.get(self.state.primary).cloned()
-                    {
+                    if ui.button(tr!("Stromstoß / Peak", "Current pulse / peak")).clicked() {
                         self.state.tab = Tab::Electrical;
-                        self.analyze(tr!("Stromstoß", "Current pulse"), move || {
-                            Ok(vec![crate::analysis::pulse::analysis(&ch, Default::default())?])
-                        });
+                        tabs::run_pulse(self);
                     }
                     if ui.button(tr!("Kennlinie / XY", "Power curve / XY")).clicked() {
                         self.state.tab = Tab::Electrical;
+                        tabs::run_curve(self);
                     }
                 }
             });
@@ -675,6 +677,9 @@ impl eframe::App for App {
             );
         }
 
+        if self.state.results.is_empty() {
+            self.textures.clear();
+        }
         // Nur mit SUITE_SCREENSHOTS: automatische Bildschirmfotos für die Doku
         let ctx = ui.ctx().clone();
         super::showcase::tick(self, &ctx);

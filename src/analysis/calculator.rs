@@ -284,6 +284,7 @@ impl Ctx<'_> {
                     ch.name
                 )
             );
+            let breaks = segment_breaks(ch);
             Ok(Val::V(
                 base.x_values()
                     .iter()
@@ -291,7 +292,7 @@ impl Ctx<'_> {
                         if *t < xs[0] || *t > xs[xs.len() - 1] {
                             f64::NAN
                         } else {
-                            dsp::interp(*t, &xs, &ch.values)
+                            dsp::interp_with_breaks(*t, &xs, &ch.values, &breaks)
                         }
                     })
                     .collect(),
@@ -389,9 +390,8 @@ impl Ctx<'_> {
     }
 }
 
-/// Intervals with two recorded values and no intervening segment boundary.
-fn recorded_intervals(base: &Channel, values: &[f64]) -> Vec<Option<f64>> {
-    let mut breaks = vec![false; values.len()];
+fn segment_breaks(base: &Channel) -> Vec<bool> {
+    let mut breaks = vec![false; base.len()];
     for segment in &base.metadata.segments {
         if let Some(value) = breaks.get_mut(segment.start) {
             *value = true;
@@ -400,6 +400,12 @@ fn recorded_intervals(base: &Channel, values: &[f64]) -> Vec<Option<f64>> {
             *value = true;
         }
     }
+    breaks
+}
+
+/// Intervals with two recorded values and no intervening segment boundary.
+fn recorded_intervals(base: &Channel, values: &[f64]) -> Vec<Option<f64>> {
+    let breaks = segment_breaks(base);
     values
         .windows(2)
         .enumerate()
@@ -614,6 +620,35 @@ mod tests {
         assert_eq!(integral[..2], [0.0, 2.0]);
         assert!(integral[2].is_nan());
         assert_eq!(integral[3..], [2.0, 4.0]);
+    }
+
+    #[test]
+    fn calculator_preserves_recorded_values_but_never_interpolates_across_segments() {
+        let a = ch("a", vec![0.0; 7]);
+        let mut b = ch("b", vec![1.0, 3.0, 7.0, 9.0]);
+        b.x = XAxis::Uniform { dx: 0.002, x0: 0.0 };
+        b.metadata.segments = vec![
+            crate::data::Segment {
+                start: 0,
+                len: 2,
+                x0: 0.0,
+                add_time: 0.0,
+            },
+            crate::data::Segment {
+                start: 2,
+                len: 2,
+                x0: 0.004,
+                add_time: 0.0,
+            },
+        ];
+        let ds = Dataset {
+            channels: vec![a, b],
+            ..Default::default()
+        };
+        let sum = compute(&ds, "a+b", "sum", "V").unwrap();
+        assert_eq!(sum.values[..3], [1.0, 2.0, 3.0]);
+        assert!(sum.values[3].is_nan());
+        assert_eq!(sum.values[4..], [7.0, 8.0, 9.0]);
     }
 
     #[test]

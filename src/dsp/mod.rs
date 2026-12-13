@@ -17,7 +17,15 @@ pub fn finite(x: &[f64]) -> Vec<f64> {
 }
 
 pub fn mean(x: &[f64]) -> f64 {
-    if x.is_empty() { f64::NAN } else { x.iter().sum::<f64>() / x.len() as f64 }
+    let Some(&first) = x.first() else {
+        return f64::NAN;
+    };
+    // Ein Rundungsrest beim Mittelwert eines konstanten Signals würde z. B.
+    // nach der Fensterung in FFT und Welch-PSD als Wechselanteil erscheinen.
+    if x.iter().all(|&value| value == first) {
+        return first;
+    }
+    x.iter().sum::<f64>() / x.len() as f64
 }
 
 pub fn rms(x: &[f64]) -> f64 {
@@ -77,12 +85,13 @@ pub fn decimate_minmax(x: &[f64], y: &[f64], max_points: usize) -> (Vec<f64>, Ve
         return (x[..n].to_vec(), y[..n].to_vec());
     }
     let buckets = max_points / 2;
-    let size = n as f64 / buckets as f64;
+    // Ganzzahlige Grenzen, damit auch der letzte Messwert sicher erfasst wird.
+    let boundary = |i: usize| (i as u128 * n as u128 / buckets as u128) as usize;
     let mut xs = Vec::with_capacity(max_points);
     let mut ys = Vec::with_capacity(max_points);
     for b in 0..buckets {
-        let s = (b as f64 * size) as usize;
-        let e = (((b + 1) as f64 * size) as usize).min(n);
+        let s = boundary(b);
+        let e = boundary(b + 1);
         if s >= e {
             continue;
         }
@@ -129,7 +138,12 @@ pub fn decimate_minmax(x: &[f64], y: &[f64], max_points: usize) -> (Vec<f64>, Ve
 
 /// Lineare Interpolation in einer aufsteigend sortierten Stützstellenfolge.
 pub fn interp(xq: f64, xs: &[f64], ys: &[f64]) -> f64 {
-    if xs.is_empty() {
+    interp_with_breaks(xq, xs, ys, &[])
+}
+
+/// Ein gesetztes `breaks[j]` trennt die Stützstellen j−1 und j.
+pub(crate) fn interp_with_breaks(xq: f64, xs: &[f64], ys: &[f64], breaks: &[bool]) -> f64 {
+    if xs.is_empty() || xs.len() != ys.len() || xq.is_nan() {
         return f64::NAN;
     }
     if xq <= xs[0] {
@@ -139,13 +153,40 @@ pub fn interp(xq: f64, xs: &[f64], ys: &[f64]) -> f64 {
         return ys[ys.len() - 1];
     }
     let j = xs.partition_point(|&v| v <= xq);
+    if j == 0 || j == xs.len() {
+        return f64::NAN;
+    }
     let (x0, x1, y0, y1) = (xs[j - 1], xs[j], ys[j - 1], ys[j]);
+    if xq == x0 {
+        return y0;
+    }
+    if breaks.get(j) == Some(&true) {
+        return f64::NAN;
+    }
     if x1 > x0 { y0 + (y1 - y0) * (xq - x0) / (x1 - x0) } else { y0 }
 }
 
 #[cfg(test)]
 mod display_tests {
     use super::*;
+
+    #[test]
+    fn decimation_preserves_a_peak_at_the_last_sample() {
+        let x: Vec<_> = (0..4004).map(f64::from).collect();
+        let mut y = vec![0.0; x.len()];
+        y[4003] = 15.0;
+        let (xs, ys) = decimate_minmax(&x, &y, 4000);
+        assert_eq!(xs.last(), Some(&4003.0));
+        assert_eq!(ys.last(), Some(&15.0));
+    }
+
+    #[test]
+    fn interpolation_rejects_missing_coordinates() {
+        assert!(interp(f64::NAN, &[1.0, 2.0], &[3.0, 4.0]).is_nan());
+        assert!(interp(1.0, &[1.0, 2.0], &[]).is_nan());
+        assert_eq!(interp(2.0, &[1.0, 2.0, 3.0], &[3.0, 4.0, f64::NAN]), 4.0);
+    }
+
     #[test]
     fn first_missing_sample_does_not_hide_single_sample_current_spike() {
         let x: Vec<_> = (0..10).map(|i| i as f64).collect();

@@ -21,9 +21,10 @@ pub fn crossings(x: &[f64], level: f64, hysteresis: f64, rising: bool) -> Vec<f6
     for i in 0..x.len() {
         let y = s * (x[i] - level);
         if !y.is_finite() {
+            armed = false;
             continue;
         }
-        if y < -h || (h == 0.0 && y < 0.0) {
+        if y < 0.0 && y <= -h {
             armed = true;
         } else if armed && y >= 0.0 && i > 0 {
             let y0 = s * (x[i - 1] - level);
@@ -63,7 +64,7 @@ pub struct Event {
 pub fn threshold_events(sig: &Signal, level: f64, above: bool, min_duration_s: f64) -> AnalysisOutput {
     let x = &sig.values;
     let s = if above { 1.0 } else { -1.0 };
-    let mut events: Vec<Event> = Vec::new();
+    let mut events = Vec::new();
     let mut i = 0;
     while i < x.len() {
         if s * (x[i] - level) > 0.0 {
@@ -92,8 +93,11 @@ pub fn threshold_events(sig: &Signal, level: f64, above: bool, min_duration_s: f
                 peak: x[pk],
                 peak_time: sig.t0 + pk as f64 / sig.fs,
             };
-            if ev.end - ev.start >= min_duration_s {
-                events.push(ev);
+            // Bei großem Zeitursprung verliert die Differenz der absoluten
+            // Zeitstempel Stellen. Die Dauer direkt im Abtastraster ermitteln.
+            let duration = (t_out - t_in) / sig.fs;
+            if duration >= min_duration_s {
+                events.push((ev, duration));
             }
         } else {
             i += 1;
@@ -106,7 +110,7 @@ pub fn threshold_events(sig: &Signal, level: f64, above: bool, min_duration_s: f
         tr_fmt!("Schwellwert-Ereignisse ({dir} {} {u})", "Threshold events ({dir} {} {u})", fmt_num(level)),
         sig.label(),
     );
-    let total: f64 = events.iter().map(|e| e.end - e.start).sum();
+    let total: f64 = events.iter().map(|(_, duration)| duration).sum();
     out.tables.push(Table::key_values(
         tr!("Übersicht", "Overview"),
         vec![
@@ -128,7 +132,7 @@ pub fn threshold_events(sig: &Signal, level: f64, above: bool, min_duration_s: f
                 tr!("Extremwert", "Extreme value"),
                 events
                     .iter()
-                    .map(|e| e.peak)
+                    .map(|(e, _)| e.peak)
                     .fold(f64::NAN, |a, b| if a.is_nan() || s * b > s * a { b } else { a })
                     .into(),
                 u,
@@ -146,12 +150,12 @@ pub fn threshold_events(sig: &Signal, level: f64, above: bool, min_duration_s: f
             tr!("Zeitpunkt Extremwert [s]", "Time of extreme [s]"),
         ],
     );
-    for (k, e) in events.iter().enumerate() {
+    for (k, (e, duration)) in events.iter().enumerate() {
         t.push(vec![
             (k + 1).into(),
             e.start.into(),
             e.end.into(),
-            (e.end - e.start).into(),
+            (*duration).into(),
             e.peak.into(),
             e.peak_time.into(),
         ]);
@@ -166,8 +170,8 @@ pub fn threshold_events(sig: &Signal, level: f64, above: bool, min_duration_s: f
     ));
     let marks = Series::line(
         tr!("Extremwerte", "Extreme values"),
-        events.iter().map(|e| e.peak_time).collect(),
-        events.iter().map(|e| e.peak).collect(),
+        events.iter().map(|(e, _)| e.peak_time).collect(),
+        events.iter().map(|(e, _)| e.peak).collect(),
     )
     .with_style(SeriesStyle::Points);
     out.plots.push(
@@ -232,7 +236,7 @@ pub fn zero_crossings(sig: &Signal) -> AnalysisOutput {
 /// Drehzahl aus einem Tacho-/Impulskanal.
 pub fn tacho_speed(sig: &Signal, pulses_per_rev: f64, level: Option<f64>) -> Result<(Vec<f64>, Vec<f64>, AnalysisOutput)> {
     ensure!(
-        pulses_per_rev > 0.0,
+        pulses_per_rev.is_finite() && pulses_per_rev > 0.0,
         tr!("Impulse pro Umdrehung müssen > 0 sein", "Pulses per revolution must be > 0")
     );
     let (lo, hi) = dsp::min_max(&sig.values);
@@ -454,6 +458,22 @@ mod tests {
         let x = [-1.0, 1.0, -1.0, 1.0];
         let e = rising_edges(&x, 0.0, 0.1);
         assert_eq!(e, vec![0.5, 2.5]);
+    }
+
+    #[test]
+    fn crossings_reset_at_gaps_and_rearm_on_the_hysteresis_threshold() {
+        let x = [-1.0, f64::NAN, 1.0, -0.5, 0.5];
+        assert_eq!(rising_edges(&x, 0.0, 0.5), vec![3.5]);
+    }
+
+    #[test]
+    fn minimum_duration_is_independent_of_time_origin() {
+        let mut signal = sig(vec![0.0, 1.0, 0.0], 1000.0);
+        signal.t0 = 1_700_000_000.0;
+        let out = threshold_events(&signal, 0.5, true, 0.001);
+        assert_eq!(out.tables[1].rows.len(), 1);
+        assert_eq!(out.tables[1].rows[0][3], Value::Num(0.001));
+        assert_eq!(out.tables[0].rows[4][1], Value::Num(0.001));
     }
 
     #[test]

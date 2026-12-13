@@ -24,6 +24,14 @@ class NativeBindingsTest(unittest.TestCase):
                 }],
             }), encoding="utf-8")
             measurement = ImcFile(str(source))
+            original = source.read_bytes()
+            with self.assertRaises(OSError):
+                measurement.export(str(source))
+            with self.assertRaises(OSError):
+                measurement.print_channel("Strom, Spitze", str(source))
+            with self.assertRaises(OSError):
+                measurement.print_table(str(source))
+            self.assertEqual(source.read_bytes(), original)
             self.assertIs(imctermite, ImcFile)
             metadata = measurement.get_channels()
             self.assertNotIn("ydata", metadata[0])
@@ -37,9 +45,22 @@ class NativeBindingsTest(unittest.TestCase):
             self.assertIn("\t", (root / "table.tsv").read_text())
             measurement.export(str(root / "pulse.parquet"))
             measurement.submit_file(str(root / "pulse.parquet"))
+            with self.assertRaises(OSError):
+                measurement.submit_file(str(root / "missing.raw"))
+            with self.assertRaises(OSError):
+                measurement.export(str(root / "pulse.parquet"))
             self.assertEqual(measurement.get_channels(True)[0]["ydata"][2], 28.0)
             with self.assertRaises(ValueError):
                 measurement.print_channel("missing", str(root / "none.csv"))
+            duplicate = json.loads(original)
+            duplicate["channels"] *= 2
+            other = root / "duplicates.json"
+            other.write_text(json.dumps(duplicate), encoding="utf-8")
+            measurement.submit_file(str(other))
+            with self.assertRaises(ValueError):
+                measurement.print_channel("Strom, Spitze", str(root / "ambiguous.csv"))
+            measurement.print_channels(str(root / "duplicates"))
+            self.assertEqual(len(list((root / "duplicates").glob("*.csv"))), 2)
 
 
 if __name__ == "__main__":

@@ -342,6 +342,28 @@ fn imc3_structured_stream_resolves_channel_ids_and_split_samples() {
 }
 
 #[test]
+fn imc3_selection_includes_decimal_endpoints_on_the_uniform_sample_grid() {
+    let mut bytes = structured_header(0);
+    bytes.extend(b"|RR1|RN1");
+    for sample in 0..7_i16 {
+        bytes.extend(sample.to_le_bytes());
+    }
+    let raw_end = bytes.len();
+    bytes.extend(b"|RE1");
+    structured_counts(&mut bytes, 1);
+    channel_descriptor(&mut bytes, 1, "Signal", 4, Some((14, 1.25)), None);
+    structured_footer(&mut bytes, raw_end);
+    let file = TempHdf5::with_extension("raw");
+    std::fs::write(&file.0, bytes).unwrap();
+
+    // Sample 5 is computed as 0.001 + 5 * 0.00025 = 0.0022500000000000003.
+    let (selected, _) = imc3::read_selected_file(&file.0, &[], Some((0.00225, 0.00225))).unwrap();
+    assert_eq!(selected.channels[0].values, [9.0]);
+    assert_eq!(selected.channels[0].metadata.properties["imc3_source_first_sample"], "5");
+    assert!(imc3::read_selected_file(&file.0, &[], Some((0.00224, 0.0022499))).is_err());
+}
+
+#[test]
 fn imc3_metadata_preview_and_window_do_not_decode_unselected_channels() {
     let mut bytes = structured_header(0);
     bytes.extend(b"|RR1|RN1");

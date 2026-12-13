@@ -20,6 +20,29 @@ pub enum XAxis {
     Explicit(#[serde(with = "metadata::samples")] Vec<f64>),
 }
 
+impl XAxis {
+    /// Align decimal window endpoints to the computed clock, e.g. 0.3 to
+    /// 3 * 0.1. Explicit coordinates are recorded values and stay exact.
+    pub(crate) fn snap_window(&self, (start, end): (f64, f64)) -> (f64, f64) {
+        let Self::Uniform { dx, x0 } = *self else {
+            return (start, end);
+        };
+        if !(start.is_finite() && end.is_finite() && start <= end && dx.is_finite() && dx > 0.0 && x0.is_finite()) {
+            return (start, end);
+        }
+        let snap = |time: f64| {
+            let offset = ((time - x0) / dx).round() * dx;
+            let sample = x0 + offset;
+            // Include the operands in the error bound for cancellation near
+            // zero. Never expand a window by an adjacent sample interval.
+            let scale = time.abs().max(x0.abs()).max(offset.abs());
+            let tolerance = (4.0 * f64::EPSILON * scale).min(dx * 0.25);
+            if (sample - time).abs() <= tolerance { sample } else { time }
+        };
+        (snap(start), snap(end))
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Channel {
     pub name: String,
@@ -174,7 +197,8 @@ impl Channel {
 
     /// Anzeigename mit Einheit, z. B. `xl [V]`
     pub fn label(&self) -> String {
-        if self.unit.is_empty() {
+        let suffix = self.name.trim_end().strip_suffix(']').and_then(|name| name.rsplit_once('['));
+        if self.unit.is_empty() || suffix.is_some_and(|(_, unit)| unit.trim() == self.unit) {
             self.name.clone()
         } else {
             format!("{} [{}]", self.name, self.unit)
@@ -396,6 +420,25 @@ mod tests {
             source_x_unit: "s".into(),
             metadata: Default::default(),
         }
+    }
+
+    #[test]
+    fn labels_do_not_repeat_units_already_in_the_header() {
+        let mut channel = ch("Voltage [V]", vec![], 1.0, 0.0);
+        assert_eq!(channel.label(), "Voltage [V]");
+        channel.name = "Voltage [L1]".into();
+        assert_eq!(channel.label(), "Voltage [L1] [V]");
+    }
+
+    #[test]
+    fn window_only_snaps_roundoff_on_a_uniform_clock() {
+        let axis = XAxis::Uniform { dx: 0.1, x0: -0.3 };
+        assert_eq!(axis.snap_window((0.0, 0.3)), (-0.3 + 3.0 * 0.1, -0.3 + 6.0 * 0.1));
+        assert_eq!(axis.snap_window((0.0, 0.2999999999)).1, 0.2999999999);
+        let axis = XAxis::Uniform { dx: 0.25, x0: 1e15 };
+        assert_eq!(axis.snap_window((1e15, 1e15)), (1e15, 1e15));
+        let explicit = XAxis::Explicit(vec![0.3, 0.3_f64.next_up()]);
+        assert_eq!(explicit.snap_window((0.3, 0.3)), (0.3, 0.3));
     }
 
     #[test]

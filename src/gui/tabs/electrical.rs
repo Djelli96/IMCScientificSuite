@@ -4,8 +4,8 @@
 use eframe::egui;
 
 use super::{aligned_pair, channel_hint, int, num, primary, run_tip, secondary, section};
-use crate::analysis::electrical;
 use crate::analysis::quantity::{self, Quantity};
+use crate::analysis::{electrical, pulse};
 use crate::gui::app::App;
 use crate::gui::state::LogLevel;
 
@@ -120,7 +120,7 @@ fn power_action(app: &mut App) {
 }
 
 fn pulse_controls(ui: &mut egui::Ui, app: &mut App) {
-    use crate::analysis::pulse::{self, PeakMode, PulseOptions};
+    use pulse::PeakMode;
     ui.horizontal_wrapped(|ui| {
         section(ui, tr!("Schnelle Stromstöße", "Fast current pulses"));
         egui::ComboBox::from_id_salt("pulse-mode")
@@ -155,17 +155,8 @@ fn pulse_controls(ui: &mut egui::Ui, app: &mut App) {
                 "Gemessener Spitzenwert mit Zeitpunkt, Pulsbreite und I²t. Originalsamples vor jeder Anzeige-Reduzierung.",
                 "Measured peak with time, pulse width and I²t. Original samples are used before plot thinning."
             ),
-        ) && let Some(ds) = app.state.dataset()
-            && let Some(ch) = ds.channels.get(app.state.primary).cloned()
-        {
-            let p = &app.state.p;
-            let options = PulseOptions {
-                range: p.pulse_limit_range.then_some((p.pulse_start, p.pulse_end)),
-                mode: p.pulse_mode,
-                baseline: p.pulse_baseline,
-                fraction: p.pulse_fraction,
-            };
-            app.analyze(tr!("Stromstoß", "Current pulse"), move || Ok(vec![pulse::analysis(&ch, options)?]));
+        ) {
+            run_pulse(app);
         }
     });
 }
@@ -182,13 +173,37 @@ fn curve_controls(ui: &mut egui::Ui, app: &mut App) {
                 "Messpunktwolke und Klassenmittel mit Min/Max, z. B. Leistung über Drehzahl oder Windgeschwindigkeit.",
                 "Measured scatter and bin averages with min/max, e.g. power versus speed or wind speed."
             ),
-        ) && let Some(ds) = app.state.dataset()
-            && let (Some(x), Some(y)) = (ds.channels.get(app.state.secondary).cloned(), ds.channels.get(app.state.primary).cloned())
-        {
-            let n = app.state.p.curve_bins;
-            app.analyze(tr!("Kennlinie / XY", "Power curve / XY"), move || {
-                Ok(vec![crate::analysis::characteristic::analysis(&x, &y, n)?])
-            });
+        ) {
+            run_curve(app);
         }
+    });
+}
+
+pub(in crate::gui) fn run_pulse(app: &mut App) {
+    let Some(ds) = app.state.dataset() else { return };
+    let index = app.state.primary;
+    let options = app.state.p.pulse_options();
+    app.analyze(tr!("Stromstoß", "Current pulse"), move || {
+        let channel = ds
+            .channels
+            .get(index)
+            .ok_or_else(|| anyhow::anyhow!(tr!("Hauptkanal fehlt", "Primary channel is missing")))?;
+        Ok(vec![pulse::analysis(channel, options)?])
+    });
+}
+
+pub(in crate::gui) fn run_curve(app: &mut App) {
+    let Some(ds) = app.state.dataset() else { return };
+    let (x, y) = (app.state.secondary, app.state.primary);
+    let n = app.state.p.curve_bins;
+    app.analyze(tr!("Kennlinie / XY", "Power curve / XY"), move || {
+        anyhow::ensure!(
+            x != y && x < ds.channels.len() && y < ds.channels.len(),
+            tr!(
+                "Für die Kennlinie zwei verschiedene Kanäle wählen",
+                "Select two different channels for the characteristic curve"
+            )
+        );
+        Ok(vec![crate::analysis::characteristic::analysis(&ds.channels[x], &ds.channels[y], n)?])
     });
 }

@@ -17,8 +17,17 @@ enum Delim {
 
 pub fn read_text(bytes: &[u8]) -> anyhow::Result<RawTable> {
     let text = decode(bytes);
-    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-    anyhow::ensure!(!lines.is_empty(), tr!("Die Datei ist leer", "The file is empty"));
+    let text = text.trim_matches(['\r', '\n']);
+    anyhow::ensure!(!text.trim().is_empty(), tr!("Die Datei ist leer", "The file is empty"));
+    // Exportierte Kanalnamen können selbst Zeilenumbrüche enthalten. Leere
+    // Messzeilen bleiben dagegen als Lücken auf der Zeitachse erhalten.
+    let lines: Vec<&str> = if text.contains('"') {
+        let (records, unterminated) = split_quoted(text, '\n');
+        anyhow::ensure!(!unterminated, tr!("Nicht geschlossenes Anführungszeichen", "Unterminated quoted field"));
+        records
+    } else {
+        text.lines().collect()
+    };
 
     let candidates = [
         (Delim::Char(';'), ','),
@@ -30,7 +39,7 @@ pub fn read_text(bytes: &[u8]) -> anyhow::Result<RawTable> {
         (Delim::Whitespace, ','),
     ];
     // Stichprobe aus dem Dateiende (dort stehen sicher Daten, kein Kopf)
-    let sample: Vec<&str> = lines.iter().rev().take(200).copied().collect();
+    let sample: Vec<&str> = lines.iter().rev().filter(|l| !l.trim().is_empty()).take(200).copied().collect();
     let mut best: Option<(usize, Delim, char)> = None;
     for (d, dec) in candidates {
         let mut widths = std::collections::HashMap::new();
@@ -54,13 +63,12 @@ pub fn read_text(bytes: &[u8]) -> anyhow::Result<RawTable> {
         && split(header, Delim::Char(',')).len() == 1
         && !header.contains([';', '\t'])
         && parse_num(header, ',').is_none()
-        && data
-            .iter()
-            .all(|row| row.bytes().filter(|&b| b == b',').count() == 1 && parse_num(row, ',').is_some())
+        && data.iter().any(|row| row.contains(','))
+        && data.iter().all(|row| missing(row.trim()) || parse_num(row, ',').is_some())
     {
         best = Some((data.len(), Delim::Single, ','));
     }
-    let (score, delim, dec) = best.unwrap();
+    let (score, delim, mut dec) = best.unwrap();
     anyhow::ensure!(
         score > 0,
         tr!(
@@ -69,6 +77,19 @@ pub fn read_text(bytes: &[u8]) -> anyhow::Result<RawTable> {
         )
     );
 
+    // Bei ganzzahligem Dateiende liefert die Stichprobe keine Information
+    // zum Dezimalzeichen. Das erste eindeutige Zahlenfeld entscheidet dann.
+    if delim != Delim::Char(',')
+        && !sample.iter().any(|line| line.contains(['.', ',']))
+        && let Some(mark) = lines
+            .iter()
+            .filter(|line| line.contains(['.', ',']))
+            .flat_map(|line| split(line, delim))
+            .find_map(|field| ['.', ','].into_iter().find(|&mark| field.contains(mark) && parse_num(field, mark).is_some()))
+    {
+        dec = mark;
+    }
+
     let grid: Vec<Vec<Cell>> = lines
         .iter()
         .map(|l| {
@@ -76,7 +97,7 @@ pub fn read_text(bytes: &[u8]) -> anyhow::Result<RawTable> {
                 .into_iter()
                 .map(|f| {
                     let f = f.trim();
-                    if f.is_empty() {
+                    if missing(f) {
                         Cell::Empty
                     } else if let Some(v) = parse_num(f, dec) {
                         Cell::Num(v)
@@ -107,6 +128,11 @@ pub fn read_text(bytes: &[u8]) -> anyhow::Result<RawTable> {
     Ok(t)
 }
 
+fn missing(field: &str) -> bool {
+    let value = field.trim_matches('"').trim();
+    value.is_empty() || value.eq_ignore_ascii_case("nan")
+}
+
 fn decode(bytes: &[u8]) -> String {
     for (bom, encoding) in [([0xFF, 0xFE], encoding_rs::UTF_16LE), ([0xFE, 0xFF], encoding_rs::UTF_16BE)] {
         if let Some(payload) = bytes.strip_prefix(&bom) {
@@ -129,7 +155,10 @@ fn split(line: &str, d: Delim) -> Vec<&str> {
     if !line.contains('"') {
         return line.split(delimiter).collect();
     }
+    split_quoted(line, delimiter).0
+}
 
+fn split_quoted(line: &str, delimiter: char) -> (Vec<&str>, bool) {
     let mut fields = Vec::new();
     let mut start = 0;
     let mut quoted = false;
@@ -144,13 +173,15 @@ fn split(line: &str, d: Delim) -> Vec<&str> {
             fields.push(&line[start..i]);
             start = i + ch.len_utf8();
             at_start = true;
+        } else if delimiter == '\n' && matches!(ch, ';' | ',' | '\t') {
+            at_start = true;
         } else if at_start && !ch.is_whitespace() {
             quoted = ch == '"';
             at_start = false;
         }
     }
     fields.push(&line[start..]);
-    fields
+    (fields, quoted)
 }
 
 /// Zahl mit gegebenem Dezimalzeichen; Tausendertrennzeichen werden nicht akzeptiert,
@@ -178,6 +209,38 @@ mod tests {
         let table = read_text("Spannung [V]\n1,25\n-2,5\n0,75\n".as_bytes()).unwrap();
         assert_eq!(table.headers, ["Spannung [V]"]);
         assert_eq!(table.columns, [vec![1.25, -2.5, 0.75]]);
+    }
+
+    #[test]
+    fn single_column_blank_and_nan_rows_keep_sample_positions() {
+        for text in ["U\n1.25\n\nNaN\n2\n", "U\r\n1,25\r\n\r\nNaN\r\n2\r\n"] {
+            let t = read_text(text.as_bytes()).unwrap();
+            assert_eq!(t.headers, ["U"]);
+            let ds = t.to_dataset(&t.suggest_config()).unwrap();
+            let u = &ds.channels[0];
+            assert_eq!(u.len(), 4);
+            assert_eq!((u.values[0], u.values[3]), (1.25, 2.0));
+            assert!(u.values[1].is_nan() && u.values[2].is_nan());
+            assert_eq!(u.x_at(3), 0.003);
+        }
+    }
+
+    #[test]
+    fn integer_tail_does_not_hide_fractional_measurements() {
+        let csv = format!("Time [s];U\n0;0.25\n{}", "1;9\n".repeat(220));
+        let t = read_text(csv.as_bytes()).unwrap();
+        assert_eq!(t.columns[1][0], 0.25);
+        assert_eq!(t.columns[1].len(), 221);
+    }
+
+    #[test]
+    fn quoted_multiline_headers_are_one_record() {
+        let csv = "\"Strom, \"\"A\"\"\noben: X [s]\",\"Strom, \"\"A\"\"\noben [A]\"\r\n0,1.5\r\n1,2.0\r\n";
+        let t = read_text(csv.as_bytes()).unwrap();
+        assert_eq!(t.headers, ["Strom, \"A\"\noben: X [s]", "Strom, \"A\"\noben [A]"]);
+        assert_eq!(t.columns[1], [1.5, 2.0]);
+        assert_eq!(t.declared_time_config().unwrap().time_column, Some(0));
+        assert!(read_text(b"\"broken,header\n0,1\n1,2").is_err());
     }
 
     #[test]

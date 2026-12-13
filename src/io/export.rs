@@ -381,3 +381,39 @@ pub(crate) fn timestamp_at(trigger: DateTime<Utc>, seconds: f64) -> Result<DateT
         .checked_add_signed(chrono::Duration::nanoseconds((seconds * 1e9).round() as i64))
         .context("Timestamp outside supported date range")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exchange_formats_keep_exact_fractional_sample_periods() {
+        let directory = tempfile::tempdir().unwrap();
+        // A single ULP change when parsing the JSON header also breaks the
+        // exact match with the binary X coordinates in a Parquet recording.
+        let channel = Channel {
+            name: "U".into(),
+            unit: "V".into(),
+            comment: String::new(),
+            values: vec![1.0 / 11.0, 1.0 / 70.0, -1.0 / 53.0],
+            x: XAxis::Uniform { dx: 1.0 / 11.0, x0: 0.0 },
+            x_is_time: true,
+            x_unit: "s".into(),
+            source_x_unit: "s".into(),
+            metadata: Default::default(),
+        };
+        let original = Dataset {
+            channels: vec![channel],
+            ..Default::default()
+        };
+        for extension in ["json", "parquet", "h5"] {
+            let path = directory.path().join(format!("sample.{extension}"));
+            write_dataset(&original, &path, &ExportOptions::default()).unwrap();
+            let crate::io::Loaded::Dataset(restored, _) = crate::io::load(&path).unwrap() else {
+                panic!("expected dataset in {extension}");
+            };
+            assert_eq!(restored.channels[0].x, original.channels[0].x, "{extension}");
+            assert_eq!(restored.channels[0].values, original.channels[0].values, "{extension}");
+        }
+    }
+}
