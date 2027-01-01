@@ -8,9 +8,33 @@ use scientific_suite::{
 };
 use std::{
     path::PathBuf,
+    process::{Command, Output, Stdio},
     str::FromStr,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        PoisonError, RwLock, RwLockReadGuard,
+        atomic::{AtomicU64, Ordering},
+    },
 };
+
+/// HDF5 opens files without O_CLOEXEC and holds an advisory lock on them. A
+/// process started by another test thread meanwhile inherits that descriptor
+/// and keeps the lock, so reopening the file fails with EAGAIN. Tests using
+/// HDF5 hold the shared side; starting a process takes the exclusive side.
+static HDF5_IN_USE: RwLock<()> = RwLock::new(());
+
+fn use_hdf5() -> RwLockReadGuard<'static, ()> {
+    HDF5_IN_USE.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// `Command::output`, but never started while this process has HDF5 files open.
+fn guarded_output(command: &mut Command) -> Output {
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let child = {
+        let _exclusive = HDF5_IN_USE.write().unwrap_or_else(PoisonError::into_inner);
+        command.spawn().unwrap()
+    };
+    child.wait_with_output().unwrap()
+}
 
 fn imc3_metadata(value_type: u32) -> Vec<u8> {
     let mut bytes = b"|imc3,1;|CN1\0Current impulse\0|CM1".to_vec();
@@ -405,19 +429,18 @@ fn imc3_metadata_preview_and_window_do_not_decode_unselected_channels() {
     assert!(warning.contains("keine vollständige Aufzeichnung") || warning.contains("not the complete recording"));
     assert_eq!(reports[0].samples, 2);
 
-    let listing = std::process::Command::new(env!("CARGO_BIN_EXE_imc-info"))
-        .arg(&file.0)
-        .args(["--preview", "--json"])
-        .output()
-        .unwrap();
+    let listing = guarded_output(Command::new(env!("CARGO_BIN_EXE_imc-info")).arg(&file.0).args(["--preview", "--json"]));
     assert!(listing.status.success(), "{}", String::from_utf8_lossy(&listing.stderr));
     let listing: serde_json::Value = serde_json::from_slice(&listing.stdout).unwrap();
     assert_eq!(listing["channels"][1]["name"], "Signal (2)");
-    let converted = std::process::Command::new(env!("CARGO_BIN_EXE_imc_convert"))
-        .arg(&file.0)
-        .args(["--channel", "Signal", "--time-window", "0.00125", "0.0015", "--list"])
-        .output()
-        .unwrap();
+    let converted = guarded_output(Command::new(env!("CARGO_BIN_EXE_imc_convert")).arg(&file.0).args([
+        "--channel",
+        "Signal",
+        "--time-window",
+        "0.00125",
+        "0.0015",
+        "--list",
+    ]));
     assert!(converted.status.success(), "{}", String::from_utf8_lossy(&converted.stderr));
     let converted: serde_json::Value = serde_json::from_slice(&converted.stdout).unwrap();
     assert_eq!(converted[0]["channels"].as_array().unwrap().len(), 1);
@@ -461,6 +484,7 @@ fn channel() -> Channel {
 
 #[test]
 fn hdf5_compressed_roundtrip_metadata_nan_complex_and_exact_uint64() {
+    let _hdf5 = use_hdf5();
     let path = TempHdf5::new();
     let mut ch = channel();
     ch.metadata.group = 2;
@@ -516,6 +540,7 @@ fn string_attr(loc: &hdf5::Location, name: &str, value: &str) {
 
 #[test]
 fn hdf5_reads_hartwich_root_arrays_and_explicit_time() {
+    let _hdf5 = use_hdf5();
     let path = TempHdf5::new();
     {
         let file = File::create(&path.0).unwrap();
@@ -539,6 +564,7 @@ fn hdf5_reads_hartwich_root_arrays_and_explicit_time() {
 
 #[test]
 fn hdf5_reads_fixed_ascii_attributes_and_uniform_axis() {
+    let _hdf5 = use_hdf5();
     let path = TempHdf5::new();
     {
         let file = File::create(&path.0).unwrap();
@@ -561,6 +587,7 @@ fn hdf5_reads_fixed_ascii_attributes_and_uniform_axis() {
 
 #[test]
 fn hdf5_rejects_unsupported_arbitrary_arrays_and_multidimensional_data() {
+    let _hdf5 = use_hdf5();
     let path = TempHdf5::new();
     {
         let file = File::create(&path.0).unwrap();
@@ -581,6 +608,7 @@ fn hdf5_rejects_unsupported_arbitrary_arrays_and_multidimensional_data() {
 
 #[test]
 fn hdf5_reads_explicit_channel_groups_with_exact_raw_counts() {
+    let _hdf5 = use_hdf5();
     let path = TempHdf5::new();
     {
         let file = File::create(&path.0).unwrap();
@@ -602,6 +630,7 @@ fn hdf5_reads_explicit_channel_groups_with_exact_raw_counts() {
 
 #[test]
 fn hdf5_invalid_channel_does_not_truncate_existing_destination() {
+    let _hdf5 = use_hdf5();
     let path = TempHdf5::new();
     std::fs::write(&path.0, b"existing destination").unwrap();
     let mut channel = channel();
