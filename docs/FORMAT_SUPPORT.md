@@ -28,8 +28,9 @@ Varianten eines Herstellerformats.
   Die Uhrzeit bleibt wie aufgezeichnet, ein Importhinweis macht darauf aufmerksam.
 - Numerische IMC2-Ereigniskanäle (`Cv`/`CV`) haben je Ereignis eine eigene Zeitbasis
   und werden mit Importwarnung übersprungen, nicht zu einem Signal verbunden.
-- Aneinandergehängte IMC2-Dateien werden je Aufnahme (`CF`) aufgelöst. Doppelte
-  CS-Indizes innerhalb einer Aufnahme sind nicht eindeutig und werden abgewiesen.
+- Aneinandergehängte IMC2-Dateien werden je Aufnahme (`CF`) aufgelöst. Bei
+  doppelten CS-Indizes innerhalb einer Aufnahme gilt mit Importwarnung der erste
+  Block nach der Kanalbeschreibung.
 - Kompression, Ereignis-/TSA-Kanäle, Bitkanäle und Hüllkurvenblöcke werden bei
   strukturiertem IMC3 nicht dekodiert. Z-Achsenangaben sind Metadaten.
 - BUS-Extraktionsregeln und proprietäre Ereignisreferenzen werden als Zusatzdaten

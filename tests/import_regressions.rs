@@ -156,8 +156,13 @@ fn concatenated_recordings_keep_their_own_buffers_and_groups() {
         assert_eq!(ds.metadata.groups[&channel.metadata.group].name, format!("G{}", channel.name));
     }
 
-    let duplicate = [recording("a", 1, nt1(), vec![], 4, cs1(&[1, 2])), cs1(&[100, 101])].concat();
-    assert!(error(&duplicate).contains("doppelt"));
+    // The CF key of the second part is lost: the block order still decides.
+    let mut second = recording("b", 1, nt1(), vec![], 4, cs1(&[100, 101]));
+    second.drain(..key("CF", 2, b"1").len());
+    let ds = read(&[recording("a", 1, nt1(), vec![], 4, cs1(&[1, 2])), second].concat());
+    assert_eq!(ds.channels[0].values, [1.0, 2.0]);
+    assert_eq!(ds.channels[1].values, [100.0, 101.0]);
+    assert!(ds.metadata.import_warnings.iter().any(|w| w.contains("mehrfach")));
 }
 
 #[test]

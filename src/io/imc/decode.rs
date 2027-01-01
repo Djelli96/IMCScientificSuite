@@ -62,7 +62,7 @@ pub fn read_component(buf: &[u8], file: &ImcFile, section: usize, comp: &Compone
     let mut segments = Vec::new();
     for b in matching {
         ensure!(b.x0.is_finite() && b.add_time.is_finite(), "non-finite Cb start position or AddTime");
-        let block = find_sample_block(file, section, b.sample_key_index).with_context(|| format!("missing CS block {}", b.sample_key_index))?;
+        let block = find_sample_block(file, b).with_context(|| format!("missing CS block {}", b.sample_key_index))?;
         let little_endian = block.little_endian;
         let available = file
             .block_data(buf, &block)
@@ -142,8 +142,19 @@ pub fn read_component(buf: &[u8], file: &ImcFile, section: usize, comp: &Compone
     })
 }
 
-fn find_sample_block(file: &ImcFile, section: usize, index: i64) -> Option<SampleBlock> {
-    file.sample_blocks.iter().find(|s| s.section == section && s.index == index).copied()
+/// Damaged concatenated files may reuse a CS index without a new CF key. Then
+/// only the order tells which samples belong to a descriptor.
+fn find_sample_block(file: &ImcFile, buffer: &BufferInfo) -> Option<SampleBlock> {
+    let id = (buffer.section, buffer.sample_key_index);
+    let mut matching = file.sample_blocks.iter().filter(|s| (s.section, s.index) == id);
+    let first = matching.next()?;
+    if matching.next().is_none() {
+        return Some(*first);
+    }
+    file.sample_blocks
+        .iter()
+        .find(|s| (s.section, s.index) == id && s.data_offset > buffer.key_offset)
+        .copied()
 }
 
 pub(in crate::io) fn decode_value(b: &[u8], fmt: NumberFormat, le: bool) -> f64 {

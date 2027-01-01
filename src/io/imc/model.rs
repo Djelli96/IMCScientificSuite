@@ -179,6 +179,8 @@ pub struct CpInfo {
 pub struct BufferInfo {
     /// CF section whose references and CS indices apply.
     pub section: usize,
+    /// File position of the Cb key; samples of a recording follow its descriptors.
+    pub key_offset: usize,
     pub buffer_ref: i64,
     /// Index des CS-Keys, in dem die Daten liegen
     pub sample_key_index: i64,

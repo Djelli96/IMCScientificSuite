@@ -219,7 +219,10 @@ fn handle_key(file: &mut ImcFile, key: &RawKey<'_>, group_name: &mut String, pen
         }
         b"Cb" => {
             let mut buffers = parse_cb(key.content)?;
-            buffers.iter_mut().for_each(|buffer| buffer.section = file.section);
+            for buffer in &mut buffers {
+                buffer.section = file.section;
+                buffer.key_offset = key.offset;
+            }
             file.buffers.extend_from_slice(&buffers);
             if let Some(comp) = last_group(file).and_then(|g| g.components.last_mut()) {
                 comp.buffers.extend(buffers);
@@ -258,17 +261,14 @@ fn handle_key(file: &mut ImcFile, key: &RawKey<'_>, group_name: &mut String, pen
         }
         b"CS" => {
             let block = parse_cs(file, key)?;
-            anyhow::ensure!(
-                !file
-                    .sample_blocks
-                    .iter()
-                    .any(|other| (other.section, other.index) == (block.section, block.index)),
-                tr_fmt!(
-                    "CS-Index {} ist doppelt vergeben; Zuordnung der Messwerte nicht eindeutig",
-                    "duplicate CS index {}; sample assignment is ambiguous",
+            let id = (block.section, block.index);
+            if file.sample_blocks.iter().any(|other| (other.section, other.index) == id) {
+                file.warnings.push(tr_fmt!(
+                    "CS-Index {} ist mehrfach vergeben; Kanäle erhalten den ersten Block nach ihrer Beschreibung",
+                    "CS index {} occurs more than once; channels use the first block after their descriptors",
                     block.index
-                )
-            );
+                ));
+            }
             file.sample_blocks.push(block);
         }
         b"CI" => {
@@ -388,6 +388,7 @@ fn parse_cb_buffers(bytes: &[u8], n: usize, user_bytes: usize, has_event_field: 
         };
         out.push(BufferInfo {
             section: 0,
+            key_offset: 0,
             buffer_ref,
             sample_key_index,
             offset_in_cs,
