@@ -160,9 +160,12 @@ pub fn fmt_time(v: f64, decimals: usize) -> String {
     }
 }
 
+/// Zeile, Spalte und Wert einer Zahlenzelle.
+type NumberCell = (usize, usize, f64);
+
 /// Zellen, deren Werte verschieden sind, aber gleich angezeigt würden, und die zur
 /// Unterscheidung nötigen Nachkommastellen. Rundungsrauschen zählt nicht als Unterschied.
-fn colliding(group: &mut [(usize, usize, f64)], show: impl Fn(f64) -> String, noise: f64) -> (Vec<(usize, usize, f64)>, usize) {
+fn colliding(group: &mut [NumberCell], show: impl Fn(f64) -> String, noise: f64) -> (Vec<NumberCell>, usize) {
     group.sort_by(|a, b| a.2.total_cmp(&b.2));
     let mut hits = Vec::new();
     let mut decimals = 0;
@@ -231,8 +234,8 @@ impl Table {
             ["grenzwert", "limit", "threshold"].iter().any(|word| label.contains(word))
         });
         // (Zeile, Spalte, Wert) je Einheit
-        let mut times: Vec<(usize, usize, f64)> = Vec::new();
-        let mut units: Vec<(&str, Vec<(usize, usize, f64)>)> = Vec::new();
+        let mut times: Vec<NumberCell> = Vec::new();
+        let mut units: Vec<(&str, Vec<NumberCell>)> = Vec::new();
         for (i, row) in self.rows.iter().enumerate() {
             let unit = match row.get(2) {
                 Some(Value::Text(u)) if key_values => u.as_str(),

@@ -48,7 +48,6 @@ fn table_xml(t: &Table) -> String {
     if t.headers.len() > MAX_COLUMNS {
         return split_columns(t, MAX_COLUMNS).iter().map(table_xml).collect();
     }
-    let ncol = t.headers.len().max(1);
     let cells = t.display_rows();
     // Tabellentext 8,5 pt, Zellrand 85 Twips
     let widths: Vec<i64> = column_widths(&t.headers, &cells, 8.5, 4.5, CONTENT_TWIPS as f64 / 20.0)
@@ -76,11 +75,10 @@ fn table_xml(t: &Table) -> String {
     s.push_str("</w:tr>");
     for (i, r) in t.rows.iter().enumerate() {
         s.push_str("<w:tr><w:trPr><w:cantSplit/></w:trPr>");
-        for c in 0..ncol {
+        for (c, w) in widths.iter().enumerate() {
             let v = r.get(c);
             let num = matches!(v, Some(Value::Num(_) | Value::Int(_)));
             let text = cells[i].get(c).map(String::as_str).unwrap_or_default();
-            let w = widths[c];
             let shade = if i % 2 == 1 {
                 "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F4F6F9\"/>"
             } else {

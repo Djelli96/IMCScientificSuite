@@ -15,7 +15,7 @@ const ORANGE: [u8; 3] = [224, 123, 0];
 
 /// Umschließendes Rechteck (x0, x1, y0, y1) aller Pixel genau dieser Farbe ab Zeile `from`.
 fn bounds(rgb: &[u8], color: [u8; 3], from: u32) -> Option<(u32, u32, u32, u32)> {
-    let hits = rgb.chunks_exact(3).enumerate().filter(|(_, c)| *c == color);
+    let hits = rgb.as_chunks::<3>().0.iter().enumerate().filter(|(_, c)| **c == color);
     hits.map(|(i, _)| (i as u32 % WIDTH, i as u32 / WIDTH))
         .filter(|(_, y)| *y >= from)
         .fold(None, |b, (x, y)| {
@@ -65,7 +65,7 @@ fn narrow_spectral_lines_are_drawn_without_breaks() {
     // In jeder Zeile zwischen Grundlinie und Spitze sind alle 19 Linien vorhanden.
     for row in top + 4..bottom - 4 {
         let line = &rgb[(row * WIDTH * 3) as usize..((row + 1) * WIDTH * 3) as usize];
-        let blue: Vec<bool> = line.chunks_exact(3).map(|c| c == BLUE).collect();
+        let blue: Vec<bool> = line.as_chunks::<3>().0.iter().map(|c| *c == BLUE).collect();
         let runs = blue.windows(2).filter(|w| !w[0] && w[1]).count();
         assert_eq!(runs, 19, "row {row}");
     }
@@ -85,7 +85,9 @@ fn bars_stay_inside_the_axes() {
     let rgb = render_rgb(&base, WIDTH, HEIGHT).unwrap();
     // Balken sind halbtransparent: jede kräftig blaue Spalte links der Achse wäre ein Überlauf.
     let outside = rgb
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .enumerate()
         .any(|(i, c)| (i as u32 % WIDTH) < 126 && c[2] > 150 && c[0] < 80);
     assert!(!outside);
@@ -117,8 +119,8 @@ fn legend_sits_above_the_data_and_colours_differ_from_limit_lines() {
     let four = (0..4).map(|k| Series::line(format!("K{k}"), x.clone(), vec![k as f64; 2000])).collect();
     let rgb = render_rgb(&PlotSpec::xy("Vier", "t", "U", four), WIDTH, HEIGHT).unwrap();
     let mut count = std::collections::HashMap::<[u8; 3], usize>::new();
-    for c in rgb.chunks_exact(3) {
-        *count.entry([c[0], c[1], c[2]]).or_default() += 1;
+    for c in rgb.as_chunks::<3>().0 {
+        *count.entry(*c).or_default() += 1;
     }
     let strong: Vec<[u8; 3]> = count
         .into_iter()
