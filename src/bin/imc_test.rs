@@ -12,6 +12,7 @@ use scientific_suite::{
     acceptance_report,
     analysis::pulse::{self, PeakMode, PulseOptions},
     data::{Channel, Dataset},
+    locale::Language,
 };
 use serde::Serialize;
 
@@ -50,6 +51,7 @@ struct Args {
 }
 
 fn main() -> ExitCode {
+    Language::from_env().set();
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| matches!(arg.as_str(), "--help" | "-h")) {
         println!("{HELP}\n{}", acceptance::verdict_priority_note());

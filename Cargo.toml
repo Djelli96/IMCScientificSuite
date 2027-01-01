@@ -2,6 +2,7 @@
 name = "scientific_suite"
 version = "1.0.0"
 edition = "2024"
+rust-version = "1.96"
 default-run = "scientific_suite"
 description = "Didi's Scientific IMC Suite – Auswertung von imc-Messdaten: RAW-Import, Signalanalyse und Berichte (PDF/DOCX/PPTX/XLSX)"
 license = "Apache-2.0"
@@ -34,14 +35,14 @@ eframe = { version = "0.38.0", features = ["glow"], optional = true }
 egui_plot = { version = "0.39.0", optional = true }
 encoding_rs = "0.8.44"
 flate2 = "1.1.11"
-image = "0.25.10"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
 num-complex = "0.4.6"
 plotters = "0.3.7"
 rfd = { version = "0.18.0", optional = true }
 rust_xlsxwriter = "0.105.0"
 rustfft = "6.4.1"
 thiserror = "2.0.21"
-zip = "9.9.0"
+zip = { version = "9.9.0", default-features = false, features = ["deflate", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.11.3"

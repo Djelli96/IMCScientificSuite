@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Clippy lints change between releases. Update this together with the
+  # version in build-linux-release.yml.
+  RUSTUP_TOOLCHAIN: '1.100.1'
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install toolchain
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy
+      - name: Check installer scripts and lockfiles
+        run: |
+          for script in installer/*.sh; do bash -n "$script"; done
+          python3 -m compileall -q installer
+          python3 - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          for path in Path('installer').glob('*.wxs'):
+              ET.parse(path)
+              print('well-formed:', path)
+          PY
+          cargo metadata --locked --format-version 1 --manifest-path bindings/python/Cargo.toml > /dev/null
+      - name: Check license texts of shipped crates
+        run: |
+          for target in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc; do
+            python3 installer/collect-licenses.py "$RUNNER_TEMP/licenses-$target.txt" --target "$target"
+          done
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Install build dependencies
+        run: bash installer/install-build-deps.sh
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Clippy without the desktop interface
+        run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
+
+  test-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install toolchain
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - name: Install build dependencies
+        run: bash installer/install-build-deps.sh
+      - name: Test
+        run: cargo test --locked
+      - name: Test without the desktop interface
+        run: cargo test --locked --no-default-features
+
+  # Covers the importers, exporters and command-line tools with static HDF5.
+  # It neither builds nor validates an MSI.
+  test-windows:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install toolchain
+        run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+      - name: Test without the desktop interface
+        run: cargo test --locked --no-default-features

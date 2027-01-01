@@ -117,6 +117,14 @@ imc_test versuch.raw --channel 'Strom L1' --expect-unit A --peak-min 10 --peak-m
 
 Bei auswertbarem Import hat ein bestätigtes Nichtbestehen Vorrang vor anderen nicht entscheidbaren Einzelprüfungen. Nicht ausdrücklich zugelassene Importwarnungen machen den Lauf nicht entscheidbar; sie bleiben im Ergebnis sichtbar. Die CLI liefert Exitcode `0` für bestanden, `1` für nicht bestanden, `2` für nicht entscheidbar und `3` für Aufruf- oder Ausgabefehler.
 
+Berichtssprache und übersetzte Meldungen von `imc_test`, `imc_finalize`, `imc_compare_runs`, `imc_studio` und `imc-info` richten sich nach der Umgebungsvariable `SUITE_LANGUAGE`: `en` für Englisch, sonst Deutsch. In der Oberfläche bestimmt sie die Startsprache. Hilfetexte und ein Teil der Fehlermeldungen liegen nur in einer Sprache vor.
+
+```bash
+SUITE_LANGUAGE=en imc_test versuch.raw --profile examples/acceptance-profile.json --pdf report.pdf > result.json
+```
+
+Unter PowerShell wird die Variable vorher mit `$env:SUITE_LANGUAGE = 'en'` gesetzt.
+
 Der Serienvergleich stellt identische Prüfprofile und Kriterien einem Referenzlauf gegenüber. Fehlende Ergebnisse werden nicht als null gewertet und die ursprünglichen Prüfurteile bleiben unverändert.
 
 ```bash
@@ -156,7 +164,7 @@ imc_convert messungen/ --recursive --pattern '*.raw' --format h5 --output ausgab
 
 ## Aus dem Quellcode bauen
 
-Rust, CMake, ein C/C++-Compiler und die Systembibliotheken für Grafik und Schrift werden zum Bauen benötigt. Die Anwendung selbst braucht keine Python-Laufzeit. Die [optionalen Python-Bindings](bindings/python/README.md) verwenden dieselben Rust-Importer und -Exporter ohne GUI-Abhängigkeiten.
+Rust ab Version 1.96, CMake, ein C/C++-Compiler und die Systembibliotheken für Grafik und Schrift werden zum Bauen benötigt. Die Anwendung selbst braucht keine Python-Laufzeit. Die [optionalen Python-Bindings](bindings/python/README.md) verwenden dieselben Rust-Importer und -Exporter ohne GUI-Abhängigkeiten.
 
 ```bash
 cargo build --locked --release --bins
@@ -181,6 +189,7 @@ The project started as a Python program of around **20,000 lines of code** and w
 
 - Work with supported IMC2/IMC3 recordings, spreadsheets, WAV, JSON, HDF5 and Parquet.
 - Inspect sampled peaks, cursor differences, pulse width, charge and I²t; make XY curves, spectra, transfer functions, order maps and Rainflow matrices.
+- Set the environment variable `SUITE_LANGUAGE=en` for English reports from `imc_test` and `imc_finalize`, and to start the desktop application in English.
 - Evaluate completed acquisitions against test profiles and compare runs against a reference. Export measurement data separately from PDF, Word, PowerPoint and Excel reports.
 
 See [GitHub Releases](https://github.com/Djelli96/IMCScientificSuite/releases) for available Windows x64 MSI and Linux amd64 DEB packages. Check the version in the filename or build from the [v1.0.0 source](https://github.com/Djelli96/IMCScientificSuite/tree/v1.0.0). The installed applications do not need Rust or Python. STUDIO integration opens experiments or hands off **completed** recordings; it is not a live hardware-control interface.

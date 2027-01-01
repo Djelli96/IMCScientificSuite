@@ -14,6 +14,7 @@ use scientific_suite::{
     analysis::pulse::{PeakMode, measured_peak},
     data::{Channel, Dataset, Segment, XAxis, metadata::samples},
     io::{self, Loaded, export::validate_dataset},
+    locale::Language,
     studio::{StudioAction, StudioLaunch},
 };
 use serde::Serialize;
@@ -34,6 +35,7 @@ replay and demo emit newline-delimited JSON for offline integration tests.
 Blocks are emitted in channel order, not real-time acquisition order.";
 
 fn main() -> ExitCode {
+    Language::from_env().set();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.is_empty() || args.iter().any(|argument| argument == "--help" || argument == "-h") {
         println!("{HELP}");
