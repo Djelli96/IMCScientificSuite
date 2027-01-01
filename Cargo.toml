@@ -2,6 +2,7 @@
 name = "scientific_suite"
 version = "1.0.0"
 edition = "2024"
+rust-version = "1.96"
 default-run = "scientific_suite"
 description = "Didi's Scientific IMC Suite – Auswertung von imc-Messdaten: RAW-Import, Signalanalyse und Berichte (PDF/DOCX/PPTX/XLSX)"
 license = "Apache-2.0"
