@@ -3,7 +3,7 @@
 
 use anyhow::{Result, bail, ensure};
 
-use crate::dsp;
+use crate::dsp::{self, special};
 use crate::report::{AnalysisOutput, DataBlock, PlotSpec, Series, SeriesStyle, Table, Value, fmt_num};
 
 use super::{Signal, time_series_plot};
@@ -257,6 +257,9 @@ pub fn tacho_speed(sig: &Signal, pulses_per_rev: f64, level: Option<f64>) -> Res
     let t: Vec<f64> = edges.windows(2).map(|w| sig.t0 + (w[0] + w[1]) / 2.0 / sig.fs).collect();
     let rpm: Vec<f64> = edges.windows(2).map(|w| 60.0 * sig.fs / ((w[1] - w[0]) * pulses_per_rev)).collect();
     let (rmin, rmax) = dsp::min_max(&rpm);
+    // Umdrehungen / Zeit: Ein Mittel über Impulse würde hohe Drehzahlen übergewichten.
+    let revolutions = (edges.len() - 1) as f64 / pulses_per_rev;
+    let mean_rpm = 60.0 * revolutions * sig.fs / (edges[edges.len() - 1] - edges[0]);
     let mut out = AnalysisOutput::new(
         tr!("Ereignisse", "Events"),
         tr!("Drehzahl aus Tachopulsen", "Rotational speed from tachometer pulses"),
@@ -268,15 +271,15 @@ pub fn tacho_speed(sig: &Signal, pulses_per_rev: f64, level: Option<f64>) -> Res
             (tr!("Impulse pro Umdrehung", "Pulses per revolution"), pulses_per_rev.into(), ""),
             (tr!("Schaltschwelle", "Trigger threshold"), level.into(), &sig.unit),
             (tr!("Erkannte Impulse", "Detected pulses"), edges.len().into(), ""),
+            (tr!("Umdrehungen gesamt", "Total revolutions"), revolutions.into(), ""),
             (
-                tr!("Umdrehungen gesamt", "Total revolutions"),
-                ((edges.len() - 1) as f64 / pulses_per_rev).into(),
-                "",
+                tr!("Mittlere Drehzahl (Umdrehungen / Zeit)", "Mean rotational speed (revolutions / time)"),
+                mean_rpm.into(),
+                "1/min",
             ),
-            (tr!("Mittlere Drehzahl", "Mean rotational speed"), dsp::mean(&rpm).into(), "1/min"),
             (tr!("Minimale Drehzahl", "Minimum rotational speed"), rmin.into(), "1/min"),
             (tr!("Maximale Drehzahl", "Maximum rotational speed"), rmax.into(), "1/min"),
-            (tr!("Mittlere Drehfrequenz", "Mean rotational frequency"), (dsp::mean(&rpm) / 60.0).into(), "Hz"),
+            (tr!("Mittlere Drehfrequenz", "Mean rotational frequency"), (mean_rpm / 60.0).into(), "Hz"),
         ],
     ));
     out.summary.push(tr_fmt!(
@@ -284,7 +287,7 @@ pub fn tacho_speed(sig: &Signal, pulses_per_rev: f64, level: Option<f64>) -> Res
         "Rotational speed {}–{} rpm (mean {} rpm).",
         fmt_num(rmin),
         fmt_num(rmax),
-        fmt_num(dsp::mean(&rpm))
+        fmt_num(mean_rpm)
     ));
     out.plots.push(PlotSpec::xy(
         tr_fmt!("Drehzahlverlauf – {}", "Rotational speed over time – {}", sig.name),
@@ -318,8 +321,36 @@ pub struct StepMetrics {
     pub settling_time: f64,
 }
 
-/// Kennwerte einer Sprungantwort. Anfangswert = Mittel der ersten 5 %, Endwert =
-/// Mittel der letzten 10 % (oder vorgegeben). Einschwingzeit = Zeit ab dem
+/// Ruhewert vor dem Sprung oder `None`, wenn die Aufnahme keinen ruhigen Vorlauf enthält.
+///
+/// Vom ersten 50-%-Durchgang geht die Suche rückwärts bis zum letzten Wert unter 5 % der
+/// Sprunghöhe. Gemittelt wird nur die erste Hälfte davor, damit ein sanfter Anlauf
+/// (Systeme höherer Ordnung) nicht einfließt.
+fn pre_step_level(x: &[f64], final_value: f64) -> Option<f64> {
+    let start = special::percentile_sorted(&special::sorted_copy(&x[..5]), 50.0);
+    let rough = |v: f64| (v - start) / (final_value - start);
+    // Kein Sprung oder 50 % nie erreicht: Das meldet die Auswertung mit dem Startwert selbst.
+    let Some(half) = x.iter().position(|v| rough(*v) >= 0.5 && final_value != start) else {
+        return Some(start);
+    };
+    let onset = x[..half].iter().rposition(|v| rough(*v) <= 0.05)? + 1;
+    let quiet = &x[..onset / 2];
+    if quiet.len() < 4 {
+        return None;
+    }
+    // Driftet schon der „Vorlauf“ über sein Rauschen hinaus, lief der Sprung bereits.
+    let (a, b) = quiet.split_at(quiet.len() / 2);
+    let (ma, mb) = (dsp::mean(a), dsp::mean(b));
+    let scatter = (a.iter().map(|v| (v - ma).powi(2)).chain(b.iter().map(|v| (v - mb).powi(2))).sum::<f64>() / quiet.len() as f64).sqrt();
+    // Bei einem Trend beträgt der Abstand der Hälften rund das Dreifache ihrer Streuung, bei
+    // Rauschen und Netzbrumm deutlich weniger.
+    let limit = 0.001 * (final_value - start).abs() + 1.5 * scatter;
+    ((mb - ma).abs() <= limit).then(|| dsp::mean(quiet))
+}
+
+/// Kennwerte einer Sprungantwort. Anfangswert = Mittel vor dem erkannten Sprung, Endwert
+/// = Mittel der letzten 10 % (oder vorgegeben). Ohne Vorlauf ist die Sprunghöhe unbekannt;
+/// dann sind alle davon abhängigen Kennwerte NaN. Einschwingzeit = Zeit ab dem
 /// 10 %-Durchgang, nach der das Signal das Toleranzband (± `band_percent` der
 /// Sprunghöhe um den Endwert) nicht mehr verlässt.
 pub fn step_metrics(sig: &Signal, band_percent: f64, final_override: Option<f64>) -> Result<StepMetrics> {
@@ -329,8 +360,29 @@ pub fn step_metrics(sig: &Signal, band_percent: f64, final_override: Option<f64>
         n >= 20,
         tr!("Zu wenige Werte für eine Sprungantwort", "Too few samples for step-response analysis")
     );
-    let initial = dsp::mean(&x[..(n / 20).max(1)]);
     let final_value = final_override.unwrap_or_else(|| dsp::mean(&x[n - (n / 10).max(1)..]));
+    ensure!(
+        dsp::min_max(x).1 > dsp::min_max(x).0,
+        tr!(
+            "Kein Sprung erkennbar (Anfangs- = Endwert)",
+            "No step detected (initial and final values are equal)"
+        )
+    );
+    let Some(initial) = pre_step_level(x, final_value) else {
+        let pk = (0..n).max_by(|&a, &b| (x[a] - x[0]).abs().total_cmp(&(x[b] - x[0]).abs())).unwrap_or(0);
+        return Ok(StepMetrics {
+            initial: f64::NAN,
+            final_value,
+            t10: f64::NAN,
+            t50: f64::NAN,
+            t90: f64::NAN,
+            rise_time: f64::NAN,
+            overshoot_percent: f64::NAN,
+            peak: x[pk],
+            peak_time: sig.t0 + pk as f64 / sig.fs,
+            settling_time: f64::NAN,
+        });
+    };
     let h = final_value - initial;
     ensure!(
         h.abs() > 1e-12 * (initial.abs() + final_value.abs() + 1.0),
@@ -400,7 +452,15 @@ pub fn step_response(sig: &Signal, band_percent: f64, final_override: Option<f64
             (tr!("Einschwingzeit (ab 10 %)", "Settling time (from 10%)"), m.settling_time.into(), "s"),
         ],
     ));
-    if m.settling_time.is_nan() {
+    if m.initial.is_nan() {
+        out.summary.push(
+            tr!(
+                "Achtung: Kein ruhiger Vorlauf vor dem Sprung erkannt – Anfangswert, Sprunghöhe, Anstiegszeit, Überschwingen und Einschwingzeit sind nicht bestimmbar. Bitte mit Vortrigger aufzeichnen.",
+                "Warning: No steady pre-trigger section found before the step. Initial value, step amplitude, rise time, overshoot and settling time cannot be determined. Record with a pre-trigger."
+            )
+            .into(),
+        );
+    } else if m.settling_time.is_nan() {
         out.summary.push(
             tr!(
                 "Das Signal bleibt bis zum Messende nicht im Toleranzband – Einschwingzeit nicht bestimmbar.",
@@ -418,6 +478,16 @@ pub fn step_response(sig: &Signal, band_percent: f64, final_override: Option<f64
     ));
     let h = m.final_value - m.initial;
     let b = band_percent / 100.0 * h.abs();
+    let mut hlines = vec![
+        (m.final_value, tr!("Endwert", "Final value").into()),
+        (m.final_value + b, String::new()),
+        (m.final_value - b, String::new()),
+        (m.initial + 0.1 * h, "10 %".into()),
+        (m.initial + 0.9 * h, "90 %".into()),
+    ];
+    hlines.retain(|(level, _)| level.is_finite());
+    let mut vlines: Vec<(f64, String)> = vec![(m.t10, "t10".into()), (m.t90, "t90".into())];
+    vlines.retain(|(time, _)| time.is_finite());
     out.plots.push(
         PlotSpec::xy(
             tr_fmt!("Sprungantwort – {}", "Step response – {}", sig.name),
@@ -425,14 +495,8 @@ pub fn step_response(sig: &Signal, band_percent: f64, final_override: Option<f64
             sig.y_label(),
             vec![time_series_plot(sig, 4000)],
         )
-        .with_hlines(vec![
-            (m.final_value, tr!("Endwert", "Final value").into()),
-            (m.final_value + b, String::new()),
-            (m.final_value - b, String::new()),
-            (m.initial + 0.1 * h, "10 %".into()),
-            (m.initial + 0.9 * h, "90 %".into()),
-        ])
-        .with_vlines(vec![(m.t10, "t10".into()), (m.t90, "t90".into())]),
+        .with_hlines(hlines)
+        .with_vlines(vlines),
     );
     Ok(out)
 }
