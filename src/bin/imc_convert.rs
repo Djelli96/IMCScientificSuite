@@ -3,6 +3,7 @@ use std::{
     collections::BTreeSet,
     fs,
     io::{self as std_io, Write},
+    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -14,6 +15,8 @@ use scientific_suite::{
         self, Loaded,
         export::{self, ExportOptions},
     },
+    locale::Language,
+    tr,
 };
 use serde::Serialize;
 
@@ -33,6 +36,8 @@ Convert FAMOS/IMC3, WAV, tables, JSON, HDF5 and Parquet using the suite's import
   --list                Print metadata JSON without sample arrays; do not export
   --channel NAME        Select an exact channel name (structured IMC3; repeatable)
   --time-window A B     Select inclusive seconds A to B (structured IMC3 time channels)
+  --rate HZ             Sample rate for tables without a time column (default: 1000,
+                        reported as an import warning)
   --check               Import and validate each input without writing outputs
   --status-json         Print a JSON report of checks, imports and exports to stdout
   --overwrite           Replace existing output files (never replace input files)
@@ -56,10 +61,12 @@ struct Args {
     overwrite: bool,
     channels: Vec<String>,
     time_window_s: Option<(f64, f64)>,
+    rate_hz: Option<f64>,
     options: ExportOptions,
 }
 
 fn main() -> ExitCode {
+    Language::from_env().set();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("{HELP}");
@@ -109,6 +116,14 @@ fn parse_args(args: &[String]) -> Result<Args> {
                     let end: f64 = next()?.parse().context("Invalid time-window end")?;
                     ensure!(start.is_finite() && end.is_finite() && start <= end, "Invalid time window");
                     result.time_window_s = Some((start, end));
+                }
+                "--rate" => {
+                    let rate: f64 = next()?.parse().context("Invalid sample rate")?;
+                    ensure!(
+                        rate.is_finite() && rate > 0.0 && rate.recip().is_finite(),
+                        "Sample rate must be finite and positive"
+                    );
+                    result.rate_hz = Some(rate);
                 }
                 "--absolute-time" => result.options.absolute_time = true,
                 "--zero-x-offset" => result.options.zero_x_offset = true,
@@ -239,12 +254,15 @@ fn run_batch(args: &Args, report: Option<&mut BatchReport>) -> Result<()> {
     let mut datasets = Vec::new();
     let mut listings = Vec::new();
     for path in &paths {
-        let dataset = match load_dataset(path, args).and_then(|dataset| {
+        // One damaged file must not end the batch, even if a decoder panics.
+        let loaded = guarded(|| {
+            let dataset = load_dataset(path, args)?;
             if args.check {
                 export::validate_dataset(&dataset)?;
             }
             Ok(dataset)
-        }) {
+        });
+        let dataset = match loaded {
             Ok(dataset) => dataset,
             Err(error) => {
                 let error = format!("{error:#}");
@@ -256,6 +274,9 @@ fn run_batch(args: &Args, report: Option<&mut BatchReport>) -> Result<()> {
                 continue;
             }
         };
+        for warning in &dataset.metadata.import_warnings {
+            eprintln!("{}: {}: {warning}", path.display(), tr!("Warnung", "Warning"));
+        }
         if let Some(report) = &mut batch.report {
             report.sources.push(SourceStatus::Ok {
                 path: path.clone(),
@@ -272,7 +293,7 @@ fn run_batch(args: &Args, report: Option<&mut BatchReport>) -> Result<()> {
         } else if args.combine {
             datasets.push(dataset);
         } else {
-            let stem = safe_name(dataset.source.file_stem().and_then(|s| s.to_str()).unwrap_or("measurement"));
+            let stem = safe_name(&path.file_stem().unwrap_or_default().to_string_lossy());
             batch.write_outputs(dataset, &stem, Some(path))?;
         }
     }
@@ -333,9 +354,10 @@ impl Batch<'_> {
             }
             sequence += 1;
         };
+        let source_name = source.unwrap_or(&dataset.source).display();
         let error = match save(dataset, &output, self.args, self.paths) {
             Ok(()) => {
-                eprintln!("{}: {} channels → {}", dataset.source.display(), dataset.channels.len(), output.display());
+                eprintln!("{source_name}: {} channels → {}", dataset.channels.len(), output.display());
                 None
             }
             Err(error) => {
@@ -363,8 +385,44 @@ fn load_dataset(path: &Path, args: &Args) -> Result<Dataset> {
     }
     match io::load(path)? {
         Loaded::Dataset(ds, _) => Ok(ds),
-        Loaded::Table(table) => table.to_dataset(&table.suggest_config()),
+        Loaded::Table(table) => {
+            let mut config = table.suggest_config();
+            if config.time_column.is_none()
+                && let Some(rate) = args.rate_hz
+            {
+                config.fallback_rate = rate;
+            }
+            let dataset = table.to_dataset(&config)?;
+            let assumed = config.time_column.is_none() && args.rate_hz.is_none();
+            if assumed && dataset.channels.iter().any(|channel| channel.x_is_time) {
+                eprintln!(
+                    "{}: {} ({} Hz)",
+                    path.display(),
+                    tr!(
+                        "ACHTUNG: keine Zeitspalte gefunden, Abtastrate nur angenommen; mit --rate HZ festlegen",
+                        "CAUTION: no time column found, the sample rate is only an assumption; set it with --rate HZ"
+                    ),
+                    config.fallback_rate
+                );
+            }
+            Ok(dataset)
+        }
     }
+}
+
+/// Report a panic inside a third-party decoder like any other import error.
+fn guarded<T>(job: impl FnOnce() -> Result<T>) -> Result<T> {
+    catch_unwind(AssertUnwindSafe(job)).unwrap_or_else(|panic| {
+        let reason = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or("unknown cause");
+        bail!(
+            "{}: {reason}",
+            tr!("interner Fehler, Datei vermutlich beschädigt", "internal error, the file is probably damaged")
+        )
+    })
 }
 
 fn collect_inputs(path: &Path, args: &Args, output: &mut BTreeSet<PathBuf>, explicit: bool) -> Result<()> {
@@ -487,7 +545,7 @@ fn save(ds: &Dataset, path: &Path, args: &Args, inputs: &BTreeSet<PathBuf>) -> R
             .open(path)
             .with_context(|| format!("Output already exists or cannot be created (use --overwrite to replace): {}", path.display()))?;
     }
-    let result = export::write_dataset(ds, path, &args.options);
+    let result = guarded(|| export::write_dataset(ds, path, &args.options));
     if result.is_err() && !args.overwrite {
         let _ = fs::remove_file(path);
     }
@@ -509,5 +567,12 @@ mod tests {
         assert!(parse_args(&["file.raw".into(), "--delimter".into()]).is_err());
         assert!(parse_args(&["file.raw".into(), "--format".into(), "exe".into()]).is_err());
         assert!(parse_args(&["file.raw".into(), "--delimiter".into(), "::".into()]).is_err());
+    }
+
+    #[test]
+    fn decoder_panics_become_import_errors() {
+        let error = guarded(|| -> Result<()> { panic!("broken dictionary") }).unwrap_err();
+        assert!(error.to_string().contains("broken dictionary"));
+        assert_eq!(guarded(|| Ok(1)).unwrap(), 1);
     }
 }
