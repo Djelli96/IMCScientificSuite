@@ -105,9 +105,35 @@ impl FilterSpec {
                 self.poly
             ),
             FilterKind::MovingAverage => tr_fmt!("Gleitender Mittelwert über {} Werte", "Moving average over {} samples", self.order),
-            k if k.needs_second_freq() => tr_fmt!("{}, {}–{} Hz, Ordnung {}", "{}, {}–{} Hz, order {}", k.name(), self.f1, self.f2, self.order),
-            k => tr_fmt!("{}, {} Hz, Ordnung {}", "{}, {} Hz, order {}", k.name(), self.f1, self.order),
+            k if k.needs_second_freq() => tr_fmt!(
+                "{}, {}–{} Hz, Ordnung {}{}",
+                "{}, {}–{} Hz, order {}{}",
+                k.name(),
+                self.f1,
+                self.f2,
+                self.order,
+                self.zero_phase_note()
+            ),
+            k => tr_fmt!(
+                "{}, {} Hz, Ordnung {}{}",
+                "{}, {} Hz, order {}{}",
+                k.name(),
+                self.f1,
+                self.order,
+                self.zero_phase_note()
+            ),
         }
+    }
+
+    /// `sosfiltfilt` wendet den Amplitudengang zweimal an: Dämpfung (auch an der
+    /// Grenzfrequenz) und wirksame Ordnung verdoppeln sich gegenüber dem Entwurf.
+    fn zero_phase_note(&self) -> String {
+        let cutoff_db = if self.kind.is_chebyshev() { 2.0 * self.ripple_db } else { 6.0 };
+        tr_fmt!(
+            " (nullphasig vorwärts/rückwärts: −{cutoff_db} dB bei der Grenzfrequenz, wirksame Ordnung {})",
+            " (zero-phase forward/backward: −{cutoff_db} dB at cutoff, effective order {})",
+            2 * self.order
+        )
     }
 
     pub fn apply(&self, x: &[f64], fs: f64) -> Result<Vec<f64>> {
