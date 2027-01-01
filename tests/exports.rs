@@ -493,6 +493,17 @@ fn cli_help_is_recognized_after_other_arguments() {
 }
 
 #[test]
+fn acceptance_tools_follow_the_language_environment_variable() {
+    for binary in [env!("CARGO_BIN_EXE_imc_test"), env!("CARGO_BIN_EXE_imc_finalize")] {
+        for (language, expected) in [("de", "nicht entscheidbaren"), ("en", "criteria are inconclusive")] {
+            let result = Command::new(binary).arg("--help").env("SUITE_LANGUAGE", language).guarded_output();
+            let help = String::from_utf8(result.stdout).unwrap();
+            assert!(help.contains(expected), "{language}: {help}");
+        }
+    }
+}
+
+#[test]
 fn atomic_writer_preserves_existing_file_after_partial_failure() {
     let temp = TempDir::new();
     let destination = temp.0.join("preserve.csv");
@@ -758,4 +769,61 @@ fn profile_cli_and_studio_handoff_report_all_required_channels() {
     assert_eq!(comparison["candidates"][0]["verdict"], "fail");
     assert_eq!(comparison["criteria"][0]["delta_summary"]["mean"], 0.0);
     assert_eq!(comparison["criteria"][1]["delta_summary"]["maximum"], 0.0);
+}
+
+#[test]
+fn single_channel_and_profile_checks_agree_on_verdict_and_measurements() {
+    let temp = TempDir::new();
+    let input = temp.0.join("recording.json");
+    let profile = temp.0.join("profile.json");
+    let run = |arguments: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_imc_test")).arg(&input).args(arguments).guarded_output();
+        let report: serde_json::Value =
+            serde_json::from_slice(&output.stdout).unwrap_or_else(|error| panic!("{error}: {}", String::from_utf8_lossy(&output.stderr)));
+        (output.status.code(), report)
+    };
+    let pulse = vec![0.0, 20.0, 0.0, 0.0];
+    let cases = [
+        ("pass", pulse.clone(), Some(25.0), Some(1.0), "positive", 0),
+        ("peak too high", pulse.clone(), Some(10.0), Some(1.0), "positive", 1),
+        ("pulse too wide", pulse.clone(), None, Some(1e-9), "absolute", 1),
+        ("missing flank", vec![0.0, 20.0, 20.0, 20.0], Some(25.0), Some(1.0), "positive", 2),
+        (
+            "failure outranks missing flank",
+            vec![0.0, 20.0, 20.0, 20.0],
+            Some(10.0),
+            Some(1.0),
+            "positive",
+            1,
+        ),
+        ("negative pulse", vec![0.0, -20.0, 0.0, 0.0], Some(25.0), Some(1.0), "negative", 0),
+        ("flat baseline", vec![0.0; 4], Some(25.0), None, "positive", 0),
+        ("missing sample", vec![0.0, 20.0, f64::NAN, 0.0], Some(25.0), None, "positive", 2),
+    ];
+    for (case, values, peak_max, width_max, polarity, expected_exit) in cases {
+        let mut ds = dataset();
+        ds.channels[0].name = "Current".into();
+        ds.channels[0].values = values;
+        export::write_dataset(&ds, &input, &ExportOptions::default()).unwrap();
+        let limits = serde_json::json!({"peak_max": peak_max, "width_max_s": width_max});
+        let settings = serde_json::json!({
+            "schema_version": 1, "name": "Parity", "revision": "1",
+            "channels": [{"name": "Current", "unit": "A", "polarity": polarity, "limits": limits}]
+        });
+        std::fs::write(&profile, serde_json::to_vec(&settings).unwrap()).unwrap();
+
+        let mut arguments = vec!["--channel".to_string(), "Current".into(), "--polarity".into(), polarity.into()];
+        for (flag, limit) in [("--peak-max", peak_max), ("--width-max", width_max)] {
+            arguments.extend(limit.map(|limit| [flag.to_string(), limit.to_string()]).into_iter().flatten());
+        }
+        let (single_exit, single) = run(&arguments.iter().map(String::as_str).collect::<Vec<_>>());
+        let (profile_exit, profile_report) = run(&["--profile", profile.to_str().unwrap()]);
+        let channel = &profile_report["channels"][0];
+        assert_eq!(single_exit, Some(expected_exit), "{case}: {single}");
+        assert_eq!(profile_exit, Some(expected_exit), "{case}: {profile_report}");
+        assert_eq!(single["checks"], channel["checks"], "{case}");
+        for field in ["sample_index", "signed_peak", "peak_excursion", "width_s"] {
+            assert_eq!(single["measurement"][field], channel["measured"][field], "{case}: {field}");
+        }
+    }
 }
