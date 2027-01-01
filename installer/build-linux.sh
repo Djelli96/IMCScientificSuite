@@ -31,7 +31,7 @@ install -Dm644 examples/acceptance-profile.json "$suite_doc/examples/acceptance-
 for suite_shot in v095_01_daten v095_02_schwingung v095_04_frequenz v095_06_bericht v095_07_stromstoss v095_08_powercurve; do
     install -m644 "docs/screenshots/$suite_shot.png" "$suite_doc/docs/screenshots/"
 done
-CARGO="$suite_cargo" python3 installer/collect-licenses.py "$suite_doc/THIRD_PARTY_LICENSES.txt"
+CARGO="$suite_cargo" python3 installer/collect-licenses.py "$suite_doc/THIRD_PARTY_LICENSES.txt" --target x86_64-unknown-linux-gnu
 install -m644 installer/scientific-suite.svg "$suite_stage/usr/share/icons/hicolor/scalable/apps/scientific-suite.svg"
 install -m644 installer/scientific-suite.desktop "$suite_stage/usr/share/applications/scientific-suite.desktop"
 suite_glibc=$(objdump -T "${suite_tools[@]/#/$suite_target/release/}" | sed -n 's/.*(GLIBC_\([0-9.]*\)).*/\1/p' | sort -V | tail -1)

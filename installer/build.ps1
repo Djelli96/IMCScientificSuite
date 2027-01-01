@@ -46,7 +46,7 @@ try {
     New-Item -ItemType Directory -Force -Path $licenses | Out-Null
     $python = Get-Command python3, python -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($null -eq $python) { throw 'Python 3 is required to generate the dependency license bundle (installer/collect-licenses.py).' }
-    & $python.Source (Join-Path $PSScriptRoot 'collect-licenses.py') $licenseBundle
+    & $python.Source (Join-Path $PSScriptRoot 'collect-licenses.py') $licenseBundle --target $target
     if ($LASTEXITCODE -ne 0) { throw 'Dependency license collection failed.' }
     $installer = Join-Path $metadata.target_directory "installer/Didi-Scientific-IMC-Suite-Setup-$version-x64.msi"
     $wixArguments = @(
