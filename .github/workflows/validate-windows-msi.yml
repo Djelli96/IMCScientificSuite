@@ -1,6 +1,6 @@
 # Checks an MSI that is already published as a release asset of this repository.
-# No workflow builds the MSI, so this deliberately does not run on pushes: a
-# result says nothing about the current sources or installer recipes.
+# New packages are built and checked by build-windows-release.yml. This workflow
+# only runs on request: a result says nothing about the current sources.
 name: Validate a published Windows MSI
 
 on:

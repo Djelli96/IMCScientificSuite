@@ -1434,7 +1434,7 @@ dependencies = [
 
 [[package]]
 name = "scientific-imc-python"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "pyo3",
  "scientific_suite",
@@ -1443,7 +1443,7 @@ dependencies = [
 
 [[package]]
 name = "scientific_suite"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "calamine",

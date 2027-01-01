@@ -42,7 +42,7 @@ Section: science
 Priority: optional
 Architecture: $suite_arch
 Maintainer: Didi Scientific IMC Suite <noreply@users.noreply.github.com>
-Depends: libc6 (>= $suite_glibc), libgcc-s1, libfontconfig1, libfreetype6, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libegl1, libgl1
+Depends: libc6 (>= $suite_glibc), libgcc-s1, libfontconfig1, libfreetype6, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libwayland-egl1, libwayland-cursor0, libegl1, libgl1
 Recommends: xdg-desktop-portal, xdg-desktop-portal-gtk | xdg-desktop-portal-kde, zenity, fonts-dejavu-core
 Homepage: https://github.com/Djelli96/IMCScientificSuite
 Description: Scientific measurement analysis and IMC2/IMC3 conversion

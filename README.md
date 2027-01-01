@@ -1,4 +1,4 @@
-# IMC Scientific Suite v1.0.0
+# IMC Scientific Suite v1.0.1
 
 > **Unabhängiges Projekt:** Ich, der Entwickler dieser Anwendung, und die IMC Scientific Suite stehen in keiner geschäftlichen, organisatorischen oder sonstigen Verbindung zur imc Test & Measurement GmbH. Die Suite ist kein offizielles imc-Produkt und wird von imc weder entwickelt noch unterstützt oder empfohlen. Die Bezeichnungen imc und FAMOS dienen hier ausschließlich der Beschreibung der unterstützten Messdaten und Formate.
 >
@@ -19,7 +19,7 @@ Die IMC Scientific Suite ist eine native Rust-Desktopanwendung für Messdaten au
 
 Referenzstände, Lizenzen und mitgelieferte Abhängigkeiten sind in den [Drittanbieterhinweisen](THIRD_PARTY_NOTICES.md) dokumentiert.
 
-[Quellcode v1.0.0](https://github.com/Djelli96/IMCScientificSuite/tree/v1.0.0) · [Installationspakete](https://github.com/Djelli96/IMCScientificSuite/releases) · [Datenformate](#datenformate) · [Prüfprofile](#prüfprofile-und-serienvergleich) · [English](#english)
+[Quellcode v1.0.1](https://github.com/Djelli96/IMCScientificSuite/tree/v1.0.1) · [Installationspakete](https://github.com/Djelli96/IMCScientificSuite/releases) · [Datenformate](#datenformate) · [Prüfprofile](#prüfprofile-und-serienvergleich) · [English](#english)
 
 ![Messdatenansicht mit Kanalwahl, gekoppelten Kurven und Messcursor](docs/screenshots/v095_01_daten.png)
 
@@ -33,6 +33,17 @@ Die verfügbaren Installer und Prüfsummen stehen unter [GitHub Releases](https:
 | Linux amd64 | `didis-scientific-imc-suite_<Version>_amd64.deb` | Im Downloadordner `sudo apt install ./Dateiname.deb` ausführen. Dabei `Dateiname.deb` durch den Paketnamen ersetzen. |
 
 Das Debian-Paket enthält die Mindestversion von GLIBC und die benötigten Systembibliotheken als Paketabhängigkeiten. Es ist nicht für jede ältere Linux-Distribution geeignet.
+
+### Neu in v1.0.1
+
+**Korrekturversion.** Einige Auswertungen liefern andere Zahlen als v1.0.0. Werte Nachweise, die auf den folgenden Funktionen beruhen, bitte neu aus.
+
+- **Auswertungen:** Leistung und Effektivwerte gelten für die ganze Aufzeichnung. THD, Bandpässe ab Ordnung 6, FFT-Amplituden, STFT, Oktavbänder, Sprungantwort und mittlere Drehzahl sind korrigiert.
+- **Import:** Tausendertrennzeichen in CSV und Excel, neuere FAMOS-Datenblöcke (`CS` Version 2) und eigene Exporte mit mehreren Abtastraten werden richtig gelesen.
+- **Berichte und Kurven:** Diagramme zeigen keine Spitzen mehr, die in den Messdaten fehlen.
+- **Sicherheit:** Die HDF5-Bibliothek ist gegen RUSTSEC-2026-0719 aktualisiert.
+
+Alle Änderungen stehen im [Änderungsprotokoll](CHANGELOG.md).
 
 ### Neu in v1.0.0
 
@@ -183,7 +194,7 @@ Die Suite steht unter [Apache-2.0](LICENSE). Die Rust-Formatmodule sind eigenst�
 
 ## English
 
-**IMC Scientific Suite v1.0.0** is a native Rust desktop application for measurement analysis, signal processing and reproducible test reports. Its German and English interface separates **Measurements**, **Analysis** and **Report**.
+**IMC Scientific Suite v1.0.1** is a native Rust desktop application for measurement analysis, signal processing and reproducible test reports. Its German and English interface separates **Measurements**, **Analysis** and **Report**.
 
 The project started as a Python program of around **20,000 lines of code** and was reworked and rebuilt as a native Rust desktop application with help from **OpenAI Codex** and **Anthropic Claude**. Thanks to the contributors to **RecordEvolution/IMCtermite**, **jgoedeke/IMCtermite**, **Apollo3zehn/ImcFamosFile** and **Hartwich/FamosIMC3-Converter**. Their work served as technical references for format compatibility, optimization and cross-checks. See the [third-party notices](THIRD_PARTY_NOTICES.md) for attribution and licensing details.
 
@@ -192,4 +203,4 @@ The project started as a Python program of around **20,000 lines of code** and w
 - Set the environment variable `SUITE_LANGUAGE=en` for English reports and messages from the command-line tools, and to start the desktop application in English.
 - Evaluate completed acquisitions against test profiles and compare runs against a reference. Export measurement data separately from PDF, Word, PowerPoint and Excel reports.
 
-See [GitHub Releases](https://github.com/Djelli96/IMCScientificSuite/releases) for available Windows x64 MSI and Linux amd64 DEB packages. Check the version in the filename or build from the [v1.0.0 source](https://github.com/Djelli96/IMCScientificSuite/tree/v1.0.0). The installed applications do not need Rust or Python. STUDIO integration opens experiments or hands off **completed** recordings; it is not a live hardware-control interface.
+See [GitHub Releases](https://github.com/Djelli96/IMCScientificSuite/releases) for available Windows x64 MSI and Linux amd64 DEB packages. Check the version in the filename or build from the [v1.0.1 source](https://github.com/Djelli96/IMCScientificSuite/tree/v1.0.1). The installed applications do not need Rust or Python. STUDIO integration opens experiments or hands off **completed** recordings; it is not a live hardware-control interface.
