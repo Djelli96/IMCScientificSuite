@@ -8,13 +8,14 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use zip::write::SimpleFileOptions;
 
-use super::document::{Block, Composed, ReportData, creation_stamp, xml_escape as x};
+use super::document::{Block, Composed, ReportData, column_widths, creation_stamp, split_columns, text_lines, xml_escape as x};
 use super::model::{Table, Value};
 use crate::APP_NAME;
 
 /// Nutzbare Breite bei A4 mit 2 cm Rändern: 17 cm
 const CONTENT_EMU: i64 = 6_120_000;
 const CONTENT_TWIPS: i64 = 9638;
+const MAX_COLUMNS: usize = 8;
 
 fn run(text: &str, bold: bool, italic: bool, size_half_pt: Option<u32>, color: Option<&str>) -> String {
     let mut rpr = String::new();
@@ -31,7 +32,11 @@ fn run(text: &str, bold: bool, italic: bool, size_half_pt: Option<u32>, color: O
         rpr.push_str(&format!("<w:sz w:val=\"{s}\"/><w:szCs w:val=\"{s}\"/>"));
     }
     let rpr = if rpr.is_empty() { String::new() } else { format!("<w:rPr>{rpr}</w:rPr>") };
-    format!("<w:r>{rpr}<w:t xml:space=\"preserve\">{}</w:t></w:r>", x(text))
+    let lines: Vec<String> = text_lines(text)
+        .iter()
+        .map(|line| format!("<w:t xml:space=\"preserve\">{}</w:t>", x(line)))
+        .collect();
+    format!("<w:r>{rpr}{}</w:r>", lines.join("<w:br/>"))
 }
 
 fn para(style: Option<&str>, runs: &str, extra_ppr: &str) -> String {
@@ -40,22 +45,31 @@ fn para(style: Option<&str>, runs: &str, extra_ppr: &str) -> String {
 }
 
 fn table_xml(t: &Table) -> String {
+    if t.headers.len() > MAX_COLUMNS {
+        return split_columns(t, MAX_COLUMNS).iter().map(table_xml).collect();
+    }
     let ncol = t.headers.len().max(1);
+    let cells = t.display_rows();
+    // Tabellentext 8,5 pt, Zellrand 85 Twips
+    let widths: Vec<i64> = column_widths(&t.headers, &cells, 8.5, 4.5, CONTENT_TWIPS as f64 / 20.0)
+        .iter()
+        .map(|w| (w * 20.0) as i64)
+        .collect();
     let mut s = String::new();
     if !t.title.is_empty() {
         s.push_str(&para(Some("Tabellentitel"), &run(&t.title, true, false, None, None), "<w:keepNext/>"));
     }
-    s.push_str("<w:tbl><w:tblPr><w:tblStyle w:val=\"Messtabelle\"/><w:tblW w:w=\"0\" w:type=\"auto\"/><w:tblLook w:val=\"04A0\" w:firstRow=\"1\" w:lastRow=\"0\" w:firstColumn=\"0\" w:lastColumn=\"0\" w:noHBand=\"0\" w:noVBand=\"1\"/></w:tblPr>");
+    s.push_str(&format!("<w:tbl><w:tblPr><w:tblStyle w:val=\"Messtabelle\"/><w:tblW w:w=\"{}\" w:type=\"dxa\"/><w:tblLayout w:type=\"fixed\"/><w:tblLook w:val=\"04A0\" w:firstRow=\"1\" w:lastRow=\"0\" w:firstColumn=\"0\" w:lastColumn=\"0\" w:noHBand=\"0\" w:noVBand=\"1\"/></w:tblPr>", widths.iter().sum::<i64>()));
     s.push_str("<w:tblGrid>");
-    for _ in 0..ncol {
-        s.push_str(&format!("<w:gridCol w:w=\"{}\"/>", CONTENT_TWIPS / ncol as i64));
+    for w in &widths {
+        s.push_str(&format!("<w:gridCol w:w=\"{w}\"/>"));
     }
     s.push_str("</w:tblGrid>");
     // Kopfzeile (wird auf Folgeseiten wiederholt)
     s.push_str("<w:tr><w:trPr><w:tblHeader/><w:cantSplit/></w:trPr>");
-    for h in &t.headers {
+    for (h, w) in t.headers.iter().zip(&widths) {
         s.push_str(&format!(
-            "<w:tc><w:tcPr><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"DCE6F2\"/></w:tcPr>{}</w:tc>",
+            "<w:tc><w:tcPr><w:tcW w:w=\"{w}\" w:type=\"dxa\"/><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"DCE6F2\"/></w:tcPr>{}</w:tc>",
             para(Some("Tabellentext"), &run(h, true, false, None, None), "")
         ));
     }
@@ -65,17 +79,18 @@ fn table_xml(t: &Table) -> String {
         for c in 0..ncol {
             let v = r.get(c);
             let num = matches!(v, Some(Value::Num(_) | Value::Int(_)));
-            let text = v.map(|v| v.display()).unwrap_or_default();
+            let text = cells[i].get(c).map(String::as_str).unwrap_or_default();
+            let w = widths[c];
             let shade = if i % 2 == 1 {
                 "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F4F6F9\"/>"
             } else {
                 ""
             };
             s.push_str(&format!(
-                "<w:tc><w:tcPr>{shade}</w:tcPr>{}</w:tc>",
+                "<w:tc><w:tcPr><w:tcW w:w=\"{w}\" w:type=\"dxa\"/>{shade}</w:tcPr>{}</w:tc>",
                 para(
                     Some("Tabellentext"),
-                    &run(&text, false, false, None, None),
+                    &run(text, false, false, None, None),
                     if num { "<w:jc w:val=\"right\"/>" } else { "" }
                 )
             ));
@@ -198,14 +213,14 @@ const STYLES: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:style w:type="paragraph" w:styleId="TOCHeading"><w:name w:val="TOC Heading"/><w:basedOn w:val="Normal"/><w:pPr><w:spacing w:after="240"/></w:pPr><w:rPr><w:b/><w:color w:val="1C4D85"/><w:sz w:val="34"/></w:rPr></w:style>
 <w:style w:type="paragraph" w:styleId="TOC1"><w:name w:val="toc 1"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:pPr><w:tabs><w:tab w:val="right" w:leader="dot" w:pos="9628"/></w:tabs><w:spacing w:before="120" w:after="40"/></w:pPr><w:rPr><w:b/></w:rPr></w:style>
 <w:style w:type="paragraph" w:styleId="TOC2"><w:name w:val="toc 2"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:pPr><w:tabs><w:tab w:val="right" w:leader="dot" w:pos="9628"/></w:tabs><w:spacing w:after="20"/><w:ind w:left="284"/></w:pPr></w:style>
-<w:style w:type="paragraph" w:styleId="Caption"><w:name w:val="caption"/><w:basedOn w:val="Normal"/><w:qFormat/><w:pPr><w:jc w:val="center"/><w:spacing w:after="240"/></w:pPr><w:rPr><w:i/><w:color w:val="555555"/><w:sz w:val="18"/></w:rPr></w:style>
-<w:style w:type="paragraph" w:styleId="Abbildung"><w:name w:val="Abbildung"/><w:basedOn w:val="Normal"/><w:pPr><w:jc w:val="center"/><w:spacing w:before="120" w:after="40"/></w:pPr></w:style>
+<w:style w:type="paragraph" w:styleId="Caption"><w:name w:val="caption"/><w:basedOn w:val="Normal"/><w:qFormat/><w:pPr><w:spacing w:after="240"/><w:jc w:val="center"/></w:pPr><w:rPr><w:i/><w:color w:val="555555"/><w:sz w:val="18"/></w:rPr></w:style>
+<w:style w:type="paragraph" w:styleId="Abbildung"><w:name w:val="Abbildung"/><w:basedOn w:val="Normal"/><w:pPr><w:spacing w:before="120" w:after="40"/><w:jc w:val="center"/></w:pPr></w:style>
 <w:style w:type="paragraph" w:styleId="Aufzaehlung"><w:name w:val="Aufzählung"/><w:basedOn w:val="Normal"/><w:pPr><w:tabs><w:tab w:val="left" w:pos="284"/></w:tabs><w:spacing w:after="60"/><w:ind w:left="284" w:hanging="284"/></w:pPr></w:style>
 <w:style w:type="paragraph" w:styleId="Tabellentitel"><w:name w:val="Tabellentitel"/><w:basedOn w:val="Normal"/><w:pPr><w:keepNext/><w:spacing w:before="200" w:after="60"/></w:pPr><w:rPr><w:sz w:val="19"/></w:rPr></w:style>
 <w:style w:type="paragraph" w:styleId="Tabellentext"><w:name w:val="Tabellentext"/><w:basedOn w:val="Normal"/><w:pPr><w:spacing w:before="20" w:after="20" w:line="240" w:lineRule="auto"/></w:pPr><w:rPr><w:sz w:val="17"/><w:szCs w:val="17"/></w:rPr></w:style>
 <w:style w:type="paragraph" w:styleId="Hinweis"><w:name w:val="Hinweis"/><w:basedOn w:val="Normal"/><w:pPr><w:spacing w:before="40" w:after="160"/></w:pPr><w:rPr><w:color w:val="666666"/><w:sz w:val="16"/></w:rPr></w:style>
-<w:style w:type="paragraph" w:styleId="Header"><w:name w:val="header"/><w:basedOn w:val="Normal"/><w:pPr><w:tabs><w:tab w:val="right" w:pos="9638"/></w:tabs><w:pBdr><w:bottom w:val="single" w:sz="4" w:space="4" w:color="BBBBBB"/></w:pBdr><w:spacing w:after="0"/></w:pPr><w:rPr><w:color w:val="666666"/><w:sz w:val="16"/></w:rPr></w:style>
-<w:style w:type="paragraph" w:styleId="Footer"><w:name w:val="footer"/><w:basedOn w:val="Normal"/><w:pPr><w:tabs><w:tab w:val="right" w:pos="9638"/></w:tabs><w:pBdr><w:top w:val="single" w:sz="4" w:space="4" w:color="BBBBBB"/></w:pBdr><w:spacing w:after="0"/></w:pPr><w:rPr><w:color w:val="666666"/><w:sz w:val="16"/></w:rPr></w:style>
+<w:style w:type="paragraph" w:styleId="Header"><w:name w:val="header"/><w:basedOn w:val="Normal"/><w:pPr><w:pBdr><w:bottom w:val="single" w:sz="4" w:space="4" w:color="BBBBBB"/></w:pBdr><w:tabs><w:tab w:val="right" w:pos="9638"/></w:tabs><w:spacing w:after="0"/></w:pPr><w:rPr><w:color w:val="666666"/><w:sz w:val="16"/></w:rPr></w:style>
+<w:style w:type="paragraph" w:styleId="Footer"><w:name w:val="footer"/><w:basedOn w:val="Normal"/><w:pPr><w:pBdr><w:top w:val="single" w:sz="4" w:space="4" w:color="BBBBBB"/></w:pBdr><w:tabs><w:tab w:val="right" w:pos="9638"/></w:tabs><w:spacing w:after="0"/></w:pPr><w:rPr><w:color w:val="666666"/><w:sz w:val="16"/></w:rPr></w:style>
 <w:style w:type="table" w:default="1" w:styleId="TableNormal"><w:name w:val="Normal Table"/><w:tblPr><w:tblInd w:w="0" w:type="dxa"/><w:tblCellMar><w:top w:w="0" w:type="dxa"/><w:left w:w="108" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/><w:right w:w="108" w:type="dxa"/></w:tblCellMar></w:tblPr></w:style>
 <w:style w:type="table" w:styleId="Messtabelle"><w:name w:val="Messtabelle"/><w:basedOn w:val="TableNormal"/><w:tblPr><w:tblBorders><w:top w:val="single" w:sz="4" w:space="0" w:color="A6B4C8"/><w:left w:val="single" w:sz="4" w:space="0" w:color="A6B4C8"/><w:bottom w:val="single" w:sz="4" w:space="0" w:color="A6B4C8"/><w:right w:val="single" w:sz="4" w:space="0" w:color="A6B4C8"/><w:insideH w:val="single" w:sz="4" w:space="0" w:color="D0D7E2"/><w:insideV w:val="single" w:sz="4" w:space="0" w:color="D0D7E2"/></w:tblBorders><w:tblCellMar><w:left w:w="85" w:type="dxa"/><w:right w:w="85" w:type="dxa"/></w:tblCellMar></w:tblPr></w:style>
 </w:styles>"#;
@@ -276,7 +291,7 @@ pub fn render(data: &ReportData, composed: &Composed) -> Result<Vec<u8>> {
         &mut zip,
         "word/settings.xml",
         format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:updateFields w:val="true"/><w:defaultTabStop w:val="708"/><w:characterSpacingControl w:val="doNotCompress"/><w:decimalSymbol w:val="{decimal}"/><w:listSeparator w:val="{separator}"/></w:settings>"#).as_bytes(),
+<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:defaultTabStop w:val="708"/><w:characterSpacingControl w:val="doNotCompress"/><w:updateFields w:val="true"/><w:decimalSymbol w:val="{decimal}"/><w:listSeparator w:val="{separator}"/></w:settings>"#).as_bytes(),
         opt,
     )?;
     let title = data.meta.title_or_default();

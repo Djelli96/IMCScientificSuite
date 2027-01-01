@@ -1,22 +1,34 @@
 //! PowerPoint-Präsentation (.pptx, PresentationML) im Format 16:9.
 //! Folien: Titel, Agenda, je Analyse eine Ergebnisfolie (Kernaussagen + Kennwerte),
-//! je Diagramm eine Bildfolie, lange Tabellen auf Folgefolien verteilt.
+//! je Diagramm eine Bildfolie. Was nicht auf eine Folie passt (Kernaussagen, lange
+//! und breite Tabellen), läuft auf Folgefolien weiter.
 
 use std::io::{Cursor, Write};
+use std::ops::Range;
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use zip::write::SimpleFileOptions;
 
-use super::document::{Composed, ReportData, chapters, section_title, xml_escape as x};
+use super::document::{Composed, ReportData, chapters, column_widths, section_title, split_columns, text_lines, truncate_table, xml_escape as x};
 use super::model::{Table, Value};
+use super::pdf::font::wrap;
 use crate::{APP_NAME, APP_VERSION};
 
 const SW: i64 = 12_192_000;
 const SH: i64 = 6_858_000;
 const MARGIN: i64 = 457_200;
 const ACCENT: &str = "1C4D85";
-const ROWS_PER_SLIDE: usize = 13;
+const WIDTH: i64 = SW - 2 * MARGIN;
+/// EMU je Punkt
+const PT: f64 = 12_700.0;
+/// Inhaltsbereich zwischen Titellinie und Fußzeile
+const TOP: i64 = 1_200_000;
+const BOTTOM: i64 = SH - 430_000;
+const ROW_H: i64 = 330_000;
+const MAX_COLUMNS: usize = 10;
+const BULLET_PT: f64 = 16.0;
+const NOTE_PT: f64 = 11.0;
 
 const NS: &str = r#"xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main""#;
 
@@ -47,20 +59,29 @@ fn text_box(id: u32, name: &str, bounds: TextBoxBounds, paras: &str, anchor: &st
     )
 }
 
+/// Textlauf; Zeilenumbrüche werden zu `<a:br/>`.
+fn runs(text: &str, rpr: &str) -> String {
+    let lines: Vec<String> = text_lines(text).iter().map(|line| format!("<a:r>{rpr}<a:t>{}</a:t></a:r>", x(line))).collect();
+    lines.join("<a:br/>")
+}
+
 fn p(text: &str, size_100: u32, bold: bool, color: &str) -> String {
-    format!(
-        r#"<a:p><a:r><a:rPr lang="{}" sz="{size_100}" b="{}" dirty="0"><a:solidFill><a:srgbClr val="{color}"/></a:solidFill><a:latin typeface="Calibri"/></a:rPr><a:t>{}</a:t></a:r></a:p>"#,
+    let rpr = format!(
+        r#"<a:rPr lang="{}" sz="{size_100}" b="{}" dirty="0"><a:solidFill><a:srgbClr val="{color}"/></a:solidFill><a:latin typeface="Calibri"/></a:rPr>"#,
         tr!("de-DE", "en-US"),
         if bold { 1 } else { 0 },
-        x(text)
-    )
+    );
+    format!("<a:p>{}</a:p>", runs(text, &rpr))
 }
 
 fn bullet(text: &str, size_100: u32) -> String {
-    format!(
-        r#"<a:p><a:pPr marL="285750" indent="-285750"><a:spcBef><a:spcPts val="600"/></a:spcBef><a:buClr><a:srgbClr val="{ACCENT}"/></a:buClr><a:buFont typeface="Arial"/><a:buChar char="•"/></a:pPr><a:r><a:rPr lang="{}" sz="{size_100}" dirty="0"><a:solidFill><a:srgbClr val="262626"/></a:solidFill><a:latin typeface="Calibri"/></a:rPr><a:t>{}</a:t></a:r></a:p>"#,
+    let rpr = format!(
+        r#"<a:rPr lang="{}" sz="{size_100}" dirty="0"><a:solidFill><a:srgbClr val="262626"/></a:solidFill><a:latin typeface="Calibri"/></a:rPr>"#,
         tr!("de-DE", "en-US"),
-        x(text)
+    );
+    format!(
+        r#"<a:p><a:pPr marL="285750" indent="-285750"><a:spcBef><a:spcPts val="600"/></a:spcBef><a:buClr><a:srgbClr val="{ACCENT}"/></a:buClr><a:buFont typeface="Arial"/><a:buChar char="•"/></a:pPr>{}</a:p>"#,
+        runs(text, &rpr)
     )
 }
 
@@ -74,11 +95,16 @@ fn rect(id: u32, x0: i64, y0: i64, w: i64, h: i64, color: &str) -> String {
 /// Standardrahmen jeder Inhaltsfolie: Titel, Akzentlinie, Fußzeile mit Foliennummer.
 fn frame(title: &str, number: usize, body: &str) -> String {
     let mut s = String::new();
+    // Lange Titel (Kanalnamen) kleiner setzen, damit sie in das Titelfeld passen
+    let size = [26.0, 20.0, 16.0]
+        .into_iter()
+        .find(|size| wrap(title, *size, true, WIDTH as f64 / PT).len() as f64 * size * 1.2 <= 640_000.0 / PT)
+        .unwrap_or(13.0);
     s.push_str(&text_box(
         2,
         tr!("Titel", "Title"),
-        TextBoxBounds::new(MARGIN, 300_000, SW - 2 * MARGIN, 640_000),
-        &p(title, 2600, true, ACCENT),
+        TextBoxBounds::new(MARGIN, 300_000, WIDTH, 640_000),
+        &p(title, (size * 100.0) as u32, true, ACCENT),
         "b",
     ));
     s.push_str(&rect(3, MARGIN, 990_000, SW - 2 * MARGIN, 22_860, ACCENT));
@@ -104,55 +130,114 @@ fn wrap_slide(shapes: &str) -> String {
     )
 }
 
-fn table_frame(id: u32, x0: i64, y0: i64, w: i64, t: &Table, rows: &[Vec<Value>]) -> String {
-    let ncol = t.headers.len().max(1);
-    let row_h: i64 = 330_000;
-    // Spaltenbreite nach Textlänge gewichten
-    let mut weight: Vec<f64> = t.headers.iter().map(|h| h.chars().count().max(4) as f64).collect();
-    weight.resize(ncol, 4.0);
-    for r in rows {
-        for (c, v) in r.iter().enumerate().take(ncol) {
-            weight[c] = weight[c].max(v.display().chars().count().min(45) as f64);
+/// Gesetzte Tabelle: Texte, Spaltenbreiten und Zeilenhöhen stehen vor der Aufteilung fest.
+struct TableLayout<'a> {
+    table: &'a Table,
+    cells: Vec<Vec<String>>,
+    widths: Vec<i64>,
+    size: f64,
+    header_h: i64,
+    heights: Vec<i64>,
+}
+
+impl<'a> TableLayout<'a> {
+    fn new(table: &'a Table, w: i64, max_h: i64) -> Self {
+        let size = if table.headers.len() > 5 { 11.0 } else { 13.0 };
+        // 72000 EMU Zellrand
+        let pad = 72_000.0 / PT;
+        let mut cells = table.display_rows();
+        let natural = column_widths(&table.headers, &cells, size, pad, w as f64 / PT);
+        let scale = w as f64 / natural.iter().sum::<f64>();
+        let widths: Vec<i64> = natural.iter().map(|n| (n * scale) as i64).collect();
+        let line_h = size * 1.2 * PT;
+        let limit = (((max_h / 2) as f64 - 72_000.0) / line_h).max(1.0) as usize;
+        let lines = |text: &str, c: usize, bold: bool| wrap(text, size, bold, widths[c] as f64 / PT - 2.0 * pad);
+        let height = |lines: usize| ROW_H.max((lines as f64 * line_h) as i64 + 72_000);
+        let header = table.headers.iter().enumerate().map(|(c, h)| lines(h, c, true).len()).max().unwrap_or(1);
+        let mut heights = Vec::with_capacity(cells.len());
+        for row in &mut cells {
+            let mut most = 1;
+            for (c, text) in row.iter_mut().enumerate().take(widths.len()) {
+                let mut wrapped = lines(text, c, false);
+                if wrapped.len() > limit {
+                    wrapped.truncate(limit);
+                    wrapped[limit - 1] = tr!("[gekürzt]", "[truncated]").into();
+                    *text = wrapped.join("\n");
+                }
+                most = most.max(wrapped.len());
+            }
+            heights.push(height(most));
+        }
+        Self {
+            table,
+            cells,
+            widths,
+            size,
+            header_h: height(header),
+            heights,
         }
     }
-    let sum: f64 = weight.iter().sum();
-    let widths: Vec<i64> = weight.iter().map(|w2| (w as f64 * w2 / sum) as i64).collect();
-    let size = if ncol > 5 { 1100 } else { 1300 };
+
+    fn height(&self, rows: &Range<usize>) -> i64 {
+        self.header_h + self.heights[rows.clone()].iter().sum::<i64>()
+    }
+
+    /// Zeilenbereiche, die jeweils in `max_h` passen.
+    fn pages(&self, max_h: i64) -> Vec<Range<usize>> {
+        let mut pages = Vec::new();
+        let mut start = 0;
+        let mut h = self.header_h;
+        for (i, row) in self.heights.iter().enumerate() {
+            if h + row > max_h && i > start {
+                pages.push(start..i);
+                start = i;
+                h = self.header_h;
+            }
+            h += row;
+        }
+        pages.push(start..self.heights.len());
+        pages
+    }
+}
+
+fn table_frame(id: u32, x0: i64, y0: i64, layout: &TableLayout, rows: Range<usize>) -> String {
+    let TableLayout { table: t, widths, .. } = layout;
+    let ncol = t.headers.len().max(1);
+    let w: i64 = widths.iter().sum();
+    let size = (layout.size * 100.0) as u32;
     let lang = tr!("de-DE", "en-US");
     let cell = |text: &str, bold: bool, fill: &str, right: bool| -> String {
-        format!(
-            r#"<a:tc><a:txBody><a:bodyPr/><a:lstStyle/><a:p><a:pPr algn="{}"/><a:r><a:rPr lang="{lang}" sz="{size}" b="{}" dirty="0"><a:solidFill><a:srgbClr val="{}"/></a:solidFill></a:rPr><a:t>{}</a:t></a:r></a:p></a:txBody><a:tcPr marL="72000" marR="72000" marT="36000" marB="36000" anchor="ctr"><a:lnL w="6350"><a:solidFill><a:srgbClr val="C8D1DE"/></a:solidFill></a:lnL><a:lnR w="6350"><a:solidFill><a:srgbClr val="C8D1DE"/></a:solidFill></a:lnR><a:lnT w="6350"><a:solidFill><a:srgbClr val="C8D1DE"/></a:solidFill></a:lnT><a:lnB w="6350"><a:solidFill><a:srgbClr val="C8D1DE"/></a:solidFill></a:lnB><a:solidFill><a:srgbClr val="{fill}"/></a:solidFill></a:tcPr></a:tc>"#,
-            if right { "r" } else { "l" },
+        let rpr = format!(
+            r#"<a:rPr lang="{lang}" sz="{size}" b="{}" dirty="0"><a:solidFill><a:srgbClr val="{}"/></a:solidFill></a:rPr>"#,
             if bold { 1 } else { 0 },
             if bold { "FFFFFF" } else { "262626" },
-            x(text)
+        );
+        format!(
+            r#"<a:tc><a:txBody><a:bodyPr/><a:lstStyle/><a:p><a:pPr algn="{}"/>{}</a:p></a:txBody><a:tcPr marL="72000" marR="72000" marT="36000" marB="36000" anchor="ctr"><a:lnL w="6350"><a:solidFill><a:srgbClr val="C8D1DE"/></a:solidFill></a:lnL><a:lnR w="6350"><a:solidFill><a:srgbClr val="C8D1DE"/></a:solidFill></a:lnR><a:lnT w="6350"><a:solidFill><a:srgbClr val="C8D1DE"/></a:solidFill></a:lnT><a:lnB w="6350"><a:solidFill><a:srgbClr val="C8D1DE"/></a:solidFill></a:lnB><a:solidFill><a:srgbClr val="{fill}"/></a:solidFill></a:tcPr></a:tc>"#,
+            if right { "r" } else { "l" },
+            runs(text, &rpr)
         )
     };
     let name = tr!("Tabelle", "Table");
     let mut s = format!(
         r#"<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="{id}" name="{name} {id}"/><p:cNvGraphicFramePr><a:graphicFrameLocks noGrp="1"/></p:cNvGraphicFramePr><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="{x0}" y="{y0}"/><a:ext cx="{w}" cy="{}"/></p:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblPr firstRow="1" bandRow="1"/><a:tblGrid>"#,
-        row_h * (rows.len() as i64 + 1)
+        layout.height(&rows)
     );
-    for wi in &widths {
+    for wi in widths {
         s.push_str(&format!(r#"<a:gridCol w="{wi}"/>"#));
     }
     s.push_str("</a:tblGrid>");
-    s.push_str(&format!(r#"<a:tr h="{row_h}">"#));
+    s.push_str(&format!(r#"<a:tr h="{}">"#, layout.header_h));
     for h in &t.headers {
         s.push_str(&cell(h, true, ACCENT, false));
     }
     s.push_str("</a:tr>");
-    for (i, r) in rows.iter().enumerate() {
-        s.push_str(&format!(r#"<a:tr h="{row_h}">"#));
+    for i in rows {
+        s.push_str(&format!(r#"<a:tr h="{}">"#, layout.heights[i]));
         let fill = if i % 2 == 0 { "FFFFFF" } else { "EEF2F7" };
         for c in 0..ncol {
-            let v = r.get(c);
-            s.push_str(&cell(
-                &v.map(|v| v.display()).unwrap_or_default(),
-                false,
-                fill,
-                matches!(v, Some(Value::Num(_) | Value::Int(_))),
-            ));
+            let right = matches!(t.rows[i].get(c), Some(Value::Num(_) | Value::Int(_)));
+            s.push_str(&cell(layout.cells[i].get(c).map(String::as_str).unwrap_or_default(), false, fill, right));
         }
         s.push_str("</a:tr>");
     }
@@ -176,7 +261,91 @@ fn picture(id: u32, w_px: u32, h_px: u32) -> String {
     )
 }
 
+/// Hinweistext unter einer Tabelle und seine Höhe.
+fn note_height(note: Option<&str>, w: i64) -> i64 {
+    note.map_or(0, |n| {
+        60_000 + (wrap(n, NOTE_PT, false, w as f64 / PT).len() as f64 * NOTE_PT * 1.25 * PT) as i64
+    })
+}
+
+fn note_box(id: u32, x0: i64, y0: i64, w: i64, note: &str) -> String {
+    let h = note_height(Some(note), w);
+    text_box(
+        id,
+        tr!("Hinweis", "Note"),
+        TextBoxBounds::new(x0, y0 + 60_000, w, h),
+        &p(note, (NOTE_PT * 100.0) as u32, false, "666666"),
+        "t",
+    )
+}
+
+fn continued(title: &str, k: usize) -> String {
+    if k == 0 {
+        title.to_string()
+    } else {
+        tr_fmt!("{title} (Forts. {})", "{title} (continued {})", k + 1)
+    }
+}
+
+fn push_slide(slides: &mut Vec<Slide>, title: &str, body: &str) {
+    let n = slides.len() + 1;
+    slides.push(Slide {
+        xml: frame(title, n, body),
+        image: None,
+    });
+}
+
+/// Ganze Tabelle mit Hinweis, auf so viele Folien wie nötig.
+fn table_slides(slides: &mut Vec<Slide>, title: &str, table: &Table, max_rows: usize) {
+    let table = truncate_table(table, max_rows);
+    let parts = split_columns(&table, MAX_COLUMNS);
+    for part in &parts {
+        // Blocktitel nennt den Spaltenbereich
+        let title = match part.title.strip_prefix(table.title.as_str()) {
+            Some(range) if parts.len() > 1 => format!("{title}{range}"),
+            _ => title.to_string(),
+        };
+        let note_h = note_height(part.note.as_deref(), WIDTH).min((BOTTOM - TOP) / 2);
+        let max_h = BOTTOM - TOP - note_h;
+        let layout = TableLayout::new(part, WIDTH, max_h);
+        let pages = layout.pages(max_h);
+        for (k, rows) in pages.iter().enumerate() {
+            let mut body = table_frame(11, MARGIN, TOP, &layout, rows.clone());
+            if let Some(note) = part.note.as_deref().filter(|_| k + 1 == pages.len()) {
+                body.push_str(&note_box(12, MARGIN, TOP + layout.height(rows), WIDTH, note));
+            }
+            push_slide(slides, &continued(&title, k), &body);
+        }
+    }
+}
+
+/// Wie viele der Kernaussagen in eine Fläche passen (mindestens eine).
+fn fitting_bullets(items: &[String], w: i64, h: i64) -> usize {
+    let width = (w - 285_750) as f64 / PT;
+    let mut free = h as f64 / PT;
+    let fits = items
+        .iter()
+        .take_while(|s| {
+            free -= wrap(s, BULLET_PT, false, width).len() as f64 * BULLET_PT * 1.2 + 6.0;
+            free >= 0.0
+        })
+        .count();
+    fits.max(1).min(items.len())
+}
+
+fn bullet_box(items: &[String], w: i64) -> String {
+    let bullets: String = items.iter().map(|b| bullet(b, (BULLET_PT * 100.0) as u32)).collect();
+    text_box(
+        10,
+        tr!("Kernaussagen", "Key findings"),
+        TextBoxBounds::new(MARGIN, TOP + 50_000, w, BOTTOM - TOP - 50_000),
+        &bullets,
+        "t",
+    )
+}
+
 fn build_slides(data: &ReportData, composed: &Composed) -> Vec<Slide> {
+    let max_rows = data.options.max_table_rows;
     let mut slides = Vec::new();
     // Titelfolie
     let title = data.meta.title_or_default();
@@ -242,119 +411,70 @@ fn build_slides(data: &ReportData, composed: &Composed) -> Vec<Slide> {
     }
     // Datengrundlage
     for t in &data.sources {
-        for (k, chunk) in t.rows.chunks(ROWS_PER_SLIDE).enumerate().take(2) {
-            let n = slides.len() + 1;
-            let fallback = if k == 0 {
-                tr!("Datengrundlage", "Data sources").to_string()
-            } else {
-                tr_fmt!("Datengrundlage (Forts. {})", "Data sources (continued {})", k + 1)
-            };
-            let title = if t.title.is_empty() {
-                fallback
-            } else if k == 0 {
-                t.title.clone()
-            } else {
-                tr_fmt!("{} (Forts. {})", "{} (continued {})", t.title, k + 1)
-            };
-            let mut body = table_frame(10, MARGIN, 1_200_000, SW - 2 * MARGIN, t, chunk);
-            if k == 1 && t.rows.len() > 2 * ROWS_PER_SLIDE {
-                let remaining = t.rows.len() - 2 * ROWS_PER_SLIDE;
-                let note = tr_fmt!("… und {remaining} weitere", "… and {remaining} more");
-                body.push_str(&text_box(
-                    11,
-                    &note,
-                    TextBoxBounds::new(MARGIN, 5_950_000, SW - 2 * MARGIN, 320_000),
-                    &bullet(&note, 1400),
-                    "t",
-                ));
-            }
-            slides.push(Slide {
-                xml: frame(&title, n, &body),
-                image: None,
-            });
-        }
+        let title = if t.title.is_empty() {
+            tr!("Datengrundlage", "Data sources")
+        } else {
+            &t.title
+        };
+        table_slides(&mut slides, title, t, max_rows);
     }
     for (_, idx) in ch {
         for i in idx {
             let sec = &data.sections[i];
             let st = section_title(sec);
-            // Ergebnisfolie: Kernaussagen links, erste Kennwerttabelle rechts
-            let first = sec
-                .tables
-                .iter()
-                .enumerate()
-                .find(|(_, t)| !t.rows.is_empty())
-                .filter(|(_, t)| t.rows.len() <= ROWS_PER_SLIDE && t.headers.len() <= 3);
-            let mut body = String::new();
-            let bullets: String = sec.summary.iter().take(6).map(|b| bullet(b, 1600)).collect();
-            match first {
-                Some((_, t)) => {
-                    let half = (SW - 2 * MARGIN) / 2;
-                    if !bullets.is_empty() {
-                        body.push_str(&text_box(
-                            10,
-                            tr!("Kernaussagen", "Key findings"),
-                            TextBoxBounds::new(MARGIN, 1_250_000, half - 200_000, 4_800_000),
-                            &bullets,
-                            "t",
-                        ));
-                        body.push_str(&table_frame(11, MARGIN + half, 1_250_000, half, t, &t.rows));
-                    } else {
-                        body.push_str(&table_frame(11, MARGIN, 1_250_000, SW - 2 * MARGIN, t, &t.rows));
-                    }
+            // Ergebnisfolie: Kernaussagen links, erste Kennwerttabelle rechts, wenn sie ganz daneben passt
+            let half = WIDTH / 2;
+            let first = sec.tables.iter().position(|t| !t.rows.is_empty());
+            let height = BOTTOM - TOP - 50_000;
+            let beside = first
+                .map(|k| (k, &sec.tables[k]))
+                .filter(|(_, t)| t.headers.len() <= 3 && !sec.summary.is_empty());
+            let beside = beside.and_then(|(k, t)| {
+                let caption_h = if t.title.is_empty() { 0 } else { 270_000 };
+                let layout = TableLayout::new(t, half, height);
+                let rows = 0..t.rows.len();
+                let note_h = note_height(t.note.as_deref(), half);
+                (caption_h + layout.height(&rows) + note_h <= height).then_some((k, t, layout, rows, caption_h))
+            });
+            let mut rest = &sec.summary[..];
+            let mut used_first = None;
+            let mut k = 0;
+            if let Some((index, t, layout, rows, caption_h)) = beside {
+                let fits = fitting_bullets(rest, half - 200_000, height);
+                let (x0, mut y) = (MARGIN + half, TOP + 50_000);
+                let mut body = bullet_box(&rest[..fits], half - 200_000);
+                if caption_h > 0 {
+                    body.push_str(&text_box(
+                        13,
+                        tr!("Tabellentitel", "Table title"),
+                        TextBoxBounds::new(x0, y, half, caption_h),
+                        &p(&t.title, 1300, true, "262626"),
+                        "t",
+                    ));
+                    y += caption_h;
                 }
-                None => {
-                    if !bullets.is_empty() {
-                        body.push_str(&text_box(
-                            10,
-                            tr!("Kernaussagen", "Key findings"),
-                            TextBoxBounds::new(MARGIN, 1_250_000, SW - 2 * MARGIN, 4_800_000),
-                            &bullets,
-                            "t",
-                        ));
-                    }
+                let table_h = layout.height(&rows);
+                body.push_str(&table_frame(11, x0, y, &layout, rows));
+                if let Some(note) = &t.note {
+                    body.push_str(&note_box(12, x0, y + table_h, half, note));
                 }
+                push_slide(&mut slides, &st, &body);
+                rest = &rest[fits..];
+                used_first = Some(index);
+                k = 1;
             }
-            let used_first = first.map(|(i, _)| i);
-            if !body.is_empty() {
-                let n = slides.len() + 1;
-                slides.push(Slide {
-                    xml: frame(&st, n, &body),
-                    image: None,
-                });
+            while !rest.is_empty() {
+                let fits = fitting_bullets(rest, WIDTH, height);
+                push_slide(&mut slides, &continued(&st, k), &bullet_box(&rest[..fits], WIDTH));
+                rest = &rest[fits..];
+                k += 1;
             }
             // weitere Tabellen
             for (ti, t) in sec.tables.iter().enumerate().filter(|(_, t)| !t.rows.is_empty()) {
-                if Some(ti) == used_first {
-                    continue;
+                if Some(ti) != used_first {
+                    let title = if t.title.is_empty() { st.clone() } else { format!("{st}: {}", t.title) };
+                    table_slides(&mut slides, &title, t, max_rows);
                 }
-                // Präsentation: nur die ersten Zeilen, vollständige Tabelle steht in PDF/Word/Excel
-                let n = slides.len() + 1;
-                let title = format!("{st}: {}", t.title);
-                let shown = &t.rows[..t.rows.len().min(ROWS_PER_SLIDE)];
-                let mut b = table_frame(11, MARGIN, 1_200_000, SW - 2 * MARGIN, t, shown);
-                if t.rows.len() > ROWS_PER_SLIDE {
-                    b.push_str(&text_box(
-                        12,
-                        tr!("Hinweis", "Note"),
-                        TextBoxBounds::new(MARGIN, SH - 700_000, SW - 2 * MARGIN, 250_000),
-                        &p(
-                            &tr_fmt!(
-                                "… {} weitere Zeilen im PDF-, Word- und Excel-Bericht",
-                                "… {} more rows in the PDF, Word and Excel reports",
-                                t.rows.len() - ROWS_PER_SLIDE
-                            ),
-                            1100,
-                            false,
-                            "808080",
-                        ),
-                        "t",
-                    ));
-                }
-                slides.push(Slide {
-                    xml: frame(&title, n, &b),
-                    image: None,
-                });
             }
             for f in &composed.section_figures[i] {
                 let fig = &composed.figures[*f];
@@ -546,16 +666,19 @@ mod tests {
     }
 }
 #[test]
-fn source_slides_name_the_file_and_report_omitted_channels() {
+fn source_slides_name_the_file_and_list_every_channel() {
     let mut table = Table::new("source.raw", &["Channel"]);
     for index in 0..28 {
-        table.push(vec![index.into()]);
+        table.push(vec![format!("channel {index}.").into()]);
     }
     let data = ReportData {
-        sources: vec![table],
+        sources: vec![table.with_note("recorded at noon")],
         ..Default::default()
     };
     let slides = build_slides(&data, &crate::report::document::compose(&data).unwrap());
     assert!(slides.iter().any(|slide| slide.xml.contains("source.raw")));
-    assert!(slides.iter().any(|slide| slide.xml.contains(tr!("und 2 weitere", "and 2 more"))));
+    for index in 0..28 {
+        assert!(slides.iter().any(|slide| slide.xml.contains(&format!("channel {index}."))), "{index}");
+    }
+    assert!(slides.iter().any(|slide| slide.xml.contains("recorded at noon")));
 }
