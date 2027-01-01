@@ -340,21 +340,19 @@ pub fn show(
                     let color = channel_color(index);
                     // egui's band shapes overshoot the extremes of dense curves by many pixels.
                     pu.line(Line::new(ch.label(), PlotPoints::Borrowed(points)).allow_band(false).width(1.2).color(color));
-                    if show_peak {
-                        if let Some(p) = cache.curve(index, ch).peak(ch, peak_in_view.then_some(visible), mode) {
-                            let label = format!("Peak {} {} · {} {x_unit}", fmt_num(p.value), ch.unit, time_label(p.time));
-                            peak_labels.push(format!("{}: {label}", ch.name));
-                            pu.points(Points::new(label.clone(), vec![[p.time, p.value]]).radius(4.5).color(color));
-                            pu.text(
-                                Text::new(
-                                    "",
-                                    PlotPoint::new(p.time, p.value),
-                                    RichText::new(label).color(color).background_color(Color32::from_rgb(255, 255, 225)),
-                                )
-                                .anchor(if p.value >= 0.0 { egui::Align2::LEFT_TOP } else { egui::Align2::LEFT_BOTTOM })
-                                .allow_hover(false),
-                            );
-                        }
+                    if show_peak && let Some(p) = cache.curve(index, ch).peak(ch, peak_in_view.then_some(visible), mode) {
+                        let label = format!("Peak {} {} · {} {x_unit}", fmt_num(p.value), ch.unit, time_label(p.time));
+                        peak_labels.push(format!("{}: {label}", ch.name));
+                        pu.points(Points::new(label.clone(), vec![[p.time, p.value]]).radius(4.5).color(color));
+                        pu.text(
+                            Text::new(
+                                "",
+                                PlotPoint::new(p.time, p.value),
+                                RichText::new(label).color(color).background_color(Color32::from_rgb(255, 255, 225)),
+                            )
+                            .anchor(if p.value >= 0.0 { egui::Align2::LEFT_TOP } else { egui::Align2::LEFT_BOTTOM })
+                            .allow_hover(false),
+                        );
                     }
                 }
                 if view.cursors {
