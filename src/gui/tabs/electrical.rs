@@ -3,11 +3,13 @@
 
 use eframe::egui;
 
-use super::{aligned_pair, channel_hint, int, num, primary, run_tip, secondary, section};
+use super::{channel_hint, channel_pair, int, num, run_tip, section};
 use crate::analysis::quantity::{self, Quantity};
 use crate::analysis::{electrical, pulse};
 use crate::gui::app::App;
+use crate::gui::source::parameter;
 use crate::gui::state::LogLevel;
+use crate::report::fmt_num;
 
 pub fn params(ui: &mut egui::Ui, app: &mut App) {
     pulse_controls(ui, app);
@@ -30,9 +32,10 @@ pub fn params(ui: &mut egui::Ui, app: &mut App) {
             ),
         ) {
             let n = app.state.p.max_harmonic;
-            if let Some(s) = primary(app) {
-                app.analyze(tr!("Oberschwingungen", "Harmonics"), move || Ok(vec![electrical::ac_analysis(&s, n)?]));
-            }
+            let settings = vec![parameter(tr!("bis Harmonische", "Maximum harmonic"), n, "")];
+            app.analyze_primary(tr!("Oberschwingungen", "Harmonics"), settings, move |s| {
+                Ok(vec![electrical::ac_analysis(&s, n)?])
+            });
         }
         if run_tip(
             ui,
@@ -40,8 +43,11 @@ pub fn params(ui: &mut egui::Ui, app: &mut App) {
             tr!("Dieselbe Auswertung für Spannung und Strom nebeneinander", "Show the same analysis side by side for voltage and current"),
         ) {
             let n = app.state.p.max_harmonic;
-            if let (Some(a), Some(b)) = (primary(app), secondary(app)) {
-                app.analyze(tr!("Oberschwingungen", "Harmonics"), move || Ok(vec![electrical::ac_analysis(&a, n)?, electrical::ac_analysis(&b, n)?]));
+            if let Some((a, b)) = channel_pair(app) {
+                let settings = vec![parameter(tr!("bis Harmonische", "Maximum harmonic"), n, "")];
+                app.analyze(tr!("Oberschwingungen", "Harmonics"), &[a, b], settings, move |input| {
+                    [a, b].into_iter().map(|index| electrical::ac_analysis(&input.signal(index)?, n)).collect()
+                });
             }
         }
     });
@@ -59,7 +65,7 @@ pub fn params(ui: &mut egui::Ui, app: &mut App) {
                 "Active, apparent, fundamental reactive and distortion power, power factor λ and cos φ₁.\nSelect voltage as the primary channel and current as the secondary channel on the left. mV/kV and mA/kA are converted automatically.",
             ),
         ) {
-            power_action(app);
+            run_power(app);
         }
     });
     ui.horizontal_wrapped(|ui| {
@@ -71,9 +77,8 @@ pub fn params(ui: &mut egui::Ui, app: &mut App) {
                 "Gleichanteil, Restwelligkeit Spitze-Spitze und Effektivwert, Welligkeitsfaktor",
                 "DC component, peak-to-peak and RMS ripple, and ripple factor"
             ),
-        ) && let Some(s) = primary(app)
-        {
-            app.analyze(tr!("Welligkeit", "Ripple"), move || Ok(vec![electrical::ripple(&s)]));
+        ) {
+            app.analyze_primary(tr!("Welligkeit", "Ripple"), vec![], |s| Ok(vec![electrical::ripple(&s)]));
         }
         if run_tip(
             ui,
@@ -82,15 +87,16 @@ pub fn params(ui: &mut egui::Ui, app: &mut App) {
                 "Spitzenwert beim Einschalten, Verhältnis zum stationären Wert und Abklingzeit",
                 "Peak at startup, ratio to steady-state level, and settling time"
             ),
-        ) && let Some(s) = primary(app)
-        {
-            app.analyze(tr!("Einschaltstrom", "Inrush current"), move || Ok(vec![electrical::inrush(&s, None)?]));
+        ) {
+            app.analyze_primary(tr!("Einschaltstrom", "Inrush current"), vec![], |s| Ok(vec![electrical::inrush(&s, None)?]));
         }
     });
 }
 
-fn power_action(app: &mut App) {
-    let Some((u, i)) = aligned_pair(app) else { return };
+pub(in crate::gui) fn run_power(app: &mut App) {
+    let Some((mut voltage, mut current)) = channel_pair(app) else { return };
+    let Some(ds) = app.state.dataset() else { return };
+    let (u, i) = (&ds.channels[voltage], &ds.channels[current]);
     let (qu, qi) = (quantity::quantity(&u.unit), quantity::quantity(&i.unit));
     if qu == Quantity::Current && qi == Quantity::Voltage {
         app.state.log(
@@ -100,10 +106,8 @@ fn power_action(app: &mut App) {
                 "The primary channel is current and the secondary channel is voltage. They will be swapped for the power calculation."
             ),
         );
-        app.analyze(tr!("Leistung", "Power"), move || Ok(vec![electrical::power_analysis(&i, &u)?]));
-        return;
-    }
-    if qu != Quantity::Voltage || qi != Quantity::Current {
+        std::mem::swap(&mut voltage, &mut current);
+    } else if qu != Quantity::Voltage || qi != Quantity::Current {
         app.state.log(
             LogLevel::Warn,
             tr_fmt!(
@@ -116,7 +120,10 @@ fn power_action(app: &mut App) {
             ),
         );
     }
-    app.analyze(tr!("Leistung", "Power"), move || Ok(vec![electrical::power_analysis(&u, &i)?]));
+    app.analyze(tr!("Leistung", "Power"), &[voltage, current], vec![], move |input| {
+        let (u, i) = input.aligned_pair(voltage, current)?;
+        Ok(vec![electrical::power_analysis(&u, &i)?])
+    });
 }
 
 fn pulse_controls(ui: &mut egui::Ui, app: &mut App) {
@@ -180,30 +187,54 @@ fn curve_controls(ui: &mut egui::Ui, app: &mut App) {
 }
 
 pub(in crate::gui) fn run_pulse(app: &mut App) {
-    let Some(ds) = app.state.dataset() else { return };
     let index = app.state.primary;
     let options = app.state.p.pulse_options();
-    app.analyze(tr!("Stromstoß", "Current pulse"), move || {
-        let channel = ds
-            .channels
-            .get(index)
-            .ok_or_else(|| anyhow::anyhow!(tr!("Hauptkanal fehlt", "Primary channel is missing")))?;
-        Ok(vec![pulse::analysis(channel, options)?])
+    let Some(unit) = app
+        .state
+        .active_data()
+        .and_then(|data| data.ds.channels.get(index))
+        .map(|channel| channel.unit.clone())
+    else {
+        return;
+    };
+    let window = match options.range {
+        Some((from, to)) => format!("{} … {} s", pulse::time_label(from), pulse::time_label(to)),
+        None => tr!("gesamte Aufnahme", "entire recording").into(),
+    };
+    let mode = match options.mode {
+        pulse::PeakMode::Absolute => "|Peak|",
+        pulse::PeakMode::Positive => "+Peak",
+        pulse::PeakMode::Negative => "−Peak",
+    };
+    let settings = vec![
+        parameter(tr!("Ausgewertetes Zeitfenster", "Evaluated time window"), window.as_str(), ""),
+        parameter(tr!("Grundwert", "Baseline"), options.baseline, &unit),
+        parameter(tr!("Spitzenwertsuche", "Peak search"), mode, ""),
+        parameter(tr!("Breite bei Anteil", "Width fraction"), options.fraction, ""),
+    ];
+    app.analyze(tr!("Stromstoß", "Current pulse"), &[index], settings, move |input| {
+        let mut result = pulse::analysis(input.channel(index)?.as_ref(), options)?;
+        result.summary.insert(
+            1,
+            tr_fmt!(
+                "Zeitfenster: {window}; Grundwert: {} {unit}.",
+                "Time window: {window}; baseline: {} {unit}.",
+                fmt_num(options.baseline)
+            ),
+        );
+        Ok(vec![result])
     });
 }
 
 pub(in crate::gui) fn run_curve(app: &mut App) {
-    let Some(ds) = app.state.dataset() else { return };
-    let (x, y) = (app.state.secondary, app.state.primary);
+    let Some((y, x)) = channel_pair(app) else { return };
     let n = app.state.p.curve_bins;
-    app.analyze(tr!("Kennlinie / XY", "Power curve / XY"), move || {
-        anyhow::ensure!(
-            x != y && x < ds.channels.len() && y < ds.channels.len(),
-            tr!(
-                "Für die Kennlinie zwei verschiedene Kanäle wählen",
-                "Select two different channels for the characteristic curve"
-            )
-        );
-        Ok(vec![crate::analysis::characteristic::analysis(&ds.channels[x], &ds.channels[y], n)?])
+    let settings = vec![parameter(tr!("Klassen", "Bins"), n, "")];
+    app.analyze(tr!("Kennlinie / XY", "Power curve / XY"), &[x, y], settings, move |input| {
+        Ok(vec![crate::analysis::characteristic::analysis(
+            input.channel(x)?.as_ref(),
+            input.channel(y)?.as_ref(),
+            n,
+        )?])
     });
 }

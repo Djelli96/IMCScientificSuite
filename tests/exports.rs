@@ -1,7 +1,10 @@
 use std::{
     path::PathBuf,
-    process::Command,
-    sync::atomic::{AtomicU64, Ordering},
+    process::{Command, Output, Stdio},
+    sync::{
+        PoisonError, RwLock, RwLockReadGuard,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use scientific_suite::{
@@ -11,6 +14,33 @@ use scientific_suite::{
         imc, raw_export,
     },
 };
+
+/// HDF5 opens files without O_CLOEXEC and holds an advisory lock on them. A
+/// process started by another test thread meanwhile inherits that descriptor,
+/// so the lock outlives `H5Fclose` here until the child exits, and reopening
+/// the file fails with EAGAIN. Tests using HDF5 in this process therefore hold
+/// the shared side; starting a process takes the exclusive side.
+static HDF5_IN_USE: RwLock<()> = RwLock::new(());
+
+fn use_hdf5() -> RwLockReadGuard<'static, ()> {
+    HDF5_IN_USE.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+trait GuardedOutput {
+    /// `Command::output`, but never started while this process has HDF5 files open.
+    fn guarded_output(&mut self) -> Output;
+}
+
+impl GuardedOutput for Command {
+    fn guarded_output(&mut self) -> Output {
+        self.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let child = {
+            let _exclusive = HDF5_IN_USE.write().unwrap_or_else(PoisonError::into_inner);
+            self.spawn().unwrap()
+        };
+        child.wait_with_output().unwrap()
+    }
+}
 
 struct TempDir(PathBuf);
 impl TempDir {
@@ -278,14 +308,12 @@ fn cli_batch_filters_inputs_lists_metadata_and_protects_existing_files() {
     let cli = env!("CARGO_BIN_EXE_imc_convert");
     let first = Command::new(cli)
         .args([input.to_str().unwrap(), "--output", out.to_str().unwrap(), "--format", "json"])
-        .output()
-        .unwrap();
+        .guarded_output();
     assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
     assert!(out.join("pulse.json").exists());
     let second = Command::new(cli)
         .args([input.to_str().unwrap(), "--output", out.to_str().unwrap(), "--format", "json"])
-        .output()
-        .unwrap();
+        .guarded_output();
     assert!(!second.status.success());
     let recursive = Command::new(cli)
         .args([
@@ -297,13 +325,11 @@ fn cli_batch_filters_inputs_lists_metadata_and_protects_existing_files() {
             "json",
             "--overwrite",
         ])
-        .output()
-        .unwrap();
+        .guarded_output();
     assert!(recursive.status.success(), "{}", String::from_utf8_lossy(&recursive.stderr));
     let listing = Command::new(cli)
         .args([temp.0.to_str().unwrap(), "--pattern", "*.raw", "--list"])
-        .output()
-        .unwrap();
+        .guarded_output();
     assert!(listing.status.success(), "{}", String::from_utf8_lossy(&listing.stderr));
     let parsed: serde_json::Value = serde_json::from_slice(&listing.stdout).unwrap();
     assert_eq!(parsed.as_array().unwrap().len(), 1);
@@ -311,8 +337,7 @@ fn cli_batch_filters_inputs_lists_metadata_and_protects_existing_files() {
     let original = std::fs::read(&input).unwrap();
     let overwrite = Command::new(cli)
         .args([input.to_str().unwrap(), "--output", temp.0.to_str().unwrap(), "--format", "raw", "--overwrite"])
-        .output()
-        .unwrap();
+        .guarded_output();
     assert!(!overwrite.status.success());
     assert_eq!(std::fs::read(&input).unwrap(), original);
 }
@@ -333,8 +358,7 @@ fn per_channel_overwrite_preserves_distinct_case_variants() {
         .arg(&input)
         .args(["--per-channel", "--format", "json", "--overwrite", "--status-json", "--output"])
         .arg(temp.0.join("out"))
-        .output()
-        .unwrap();
+        .guarded_output();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let paths = report["outputs"].as_array().unwrap();
@@ -366,7 +390,7 @@ fn cli_batch_status_preserves_partial_success_and_checks_without_outputs() {
 
     let mut command = Command::new(env!("CARGO_BIN_EXE_imc_convert"));
     command.args([&broken, &input]).arg("--output").arg(&output_dir).arg("--status-json");
-    let checked = command.arg("--check").output().unwrap();
+    let checked = command.arg("--check").guarded_output();
     assert!(!checked.status.success());
     assert!(!output_dir.exists());
     let report: serde_json::Value = serde_json::from_slice(&checked.stdout).unwrap();
@@ -382,8 +406,7 @@ fn cli_batch_status_preserves_partial_success_and_checks_without_outputs() {
         .arg("--output")
         .arg(&output_dir)
         .args(["--status-json", "--per-channel", "--format", "json"])
-        .output()
-        .unwrap();
+        .guarded_output();
     assert!(!converted.status.success());
     let report: serde_json::Value = serde_json::from_slice(&converted.stdout).unwrap();
     assert_eq!(report["mode"], "convert");
@@ -414,8 +437,7 @@ fn incomplete_combine_does_not_create_or_overwrite_output() {
             .args([&broken, &good])
             .args(["--combine", "--overwrite", "--format", "json", "--status-json", "--output"])
             .arg(&output_dir)
-            .output()
-            .unwrap();
+            .guarded_output();
         assert!(!output.status.success());
         let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(report["sources"][0]["status"], "failed");
@@ -445,8 +467,7 @@ fn invalid_delimiter_does_not_replace_existing_conversion() {
         .arg(&input)
         .args(["--overwrite", "--delimiter", "\"", "--output"])
         .arg(&temp.0)
-        .output()
-        .unwrap();
+        .guarded_output();
     assert!(!output.status.success());
     assert_eq!(std::fs::read(destination).unwrap(), previous);
 }
@@ -465,9 +486,20 @@ fn csv_protects_text_headers_but_leaves_negative_numbers_numeric() {
 #[test]
 fn cli_help_is_recognized_after_other_arguments() {
     for binary in [env!("CARGO_BIN_EXE_imc_compare_runs"), env!("CARGO_BIN_EXE_imc_studio")] {
-        let result = Command::new(binary).args(["unrecognized", "--help"]).output().unwrap();
+        let result = Command::new(binary).args(["unrecognized", "--help"]).guarded_output();
         assert!(result.status.success());
         assert!(!result.stdout.is_empty());
+    }
+}
+
+#[test]
+fn acceptance_tools_follow_the_language_environment_variable() {
+    for binary in [env!("CARGO_BIN_EXE_imc_test"), env!("CARGO_BIN_EXE_imc_finalize")] {
+        for (language, expected) in [("de", "nicht entscheidbaren"), ("en", "criteria are inconclusive")] {
+            let result = Command::new(binary).arg("--help").env("SUITE_LANGUAGE", language).guarded_output();
+            let help = String::from_utf8(result.stdout).unwrap();
+            assert!(help.contains(expected), "{language}: {help}");
+        }
     }
 }
 
@@ -511,8 +543,7 @@ fn inspection_reports_values_and_block_offsets_and_fails_strict_on_warnings() {
         Command::new(env!("CARGO_BIN_EXE_imc-info"))
             .arg(&input)
             .args(["--strict", "--json", "--keys", "--quality", "--values", "1"])
-            .output()
-            .unwrap()
+            .guarded_output()
     };
     let output = inspect();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
@@ -544,6 +575,7 @@ fn inspection_reports_values_and_block_offsets_and_fails_strict_on_warnings() {
 
 #[test]
 fn derived_channel_provenance_round_trips_in_suite_exchange_formats() {
+    let _hdf5 = use_hdf5();
     let temp = TempDir::new();
     let mut ds = dataset();
     ds.channels[0].name = "current".into();
@@ -565,6 +597,7 @@ fn derived_channel_provenance_round_trips_in_suite_exchange_formats() {
 fn nonfinite_derivation_settings_round_trip_in_suite_exchange_formats() {
     use scientific_suite::data::{Derivation, DerivationOperation};
 
+    let _hdf5 = use_hdf5();
     let temp = TempDir::new();
     let mut ds = dataset();
     let mut velocity = channel();
@@ -620,7 +653,7 @@ fn acceptance_cli_distinguishes_limit_failure_from_an_unreliable_import() {
         if accept_warnings {
             command.arg("--allow-import-warnings");
         }
-        let output = command.output().unwrap();
+        let output = command.guarded_output();
         let report: serde_json::Value =
             serde_json::from_slice(&output.stdout).unwrap_or_else(|error| panic!("{error}: {}", String::from_utf8_lossy(&output.stderr)));
         (output.status.code(), report)
@@ -680,8 +713,7 @@ fn profile_cli_and_studio_handoff_report_all_required_channels() {
             .arg(&profile)
             .arg("--pdf")
             .arg(&pdf)
-            .output()
-            .unwrap()
+            .guarded_output()
     };
     let output = run();
     assert_eq!(output.status.code(), Some(1), "{}", String::from_utf8_lossy(&output.stderr));
@@ -706,8 +738,7 @@ fn profile_cli_and_studio_handoff_report_all_required_channels() {
             .arg(&profile)
             .arg("--output")
             .arg(&runs)
-            .output()
-            .unwrap()
+            .guarded_output()
     };
     let output = handoff();
     assert_eq!(output.status.code(), Some(1), "{}", String::from_utf8_lossy(&output.stderr));
@@ -731,12 +762,68 @@ fn profile_cli_and_studio_handoff_report_all_required_channels() {
     let comparison = Command::new(env!("CARGO_BIN_EXE_imc_compare_runs"))
         .arg(&reference)
         .arg(published.join("report.json"))
-        .output()
-        .unwrap();
+        .guarded_output();
     assert!(comparison.status.success(), "{}", String::from_utf8_lossy(&comparison.stderr));
     let comparison: serde_json::Value = serde_json::from_slice(&comparison.stdout).unwrap();
     assert_eq!(comparison["reference"]["verdict"], "fail");
     assert_eq!(comparison["candidates"][0]["verdict"], "fail");
     assert_eq!(comparison["criteria"][0]["delta_summary"]["mean"], 0.0);
     assert_eq!(comparison["criteria"][1]["delta_summary"]["maximum"], 0.0);
+}
+
+#[test]
+fn single_channel_and_profile_checks_agree_on_verdict_and_measurements() {
+    let temp = TempDir::new();
+    let input = temp.0.join("recording.json");
+    let profile = temp.0.join("profile.json");
+    let run = |arguments: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_imc_test")).arg(&input).args(arguments).guarded_output();
+        let report: serde_json::Value =
+            serde_json::from_slice(&output.stdout).unwrap_or_else(|error| panic!("{error}: {}", String::from_utf8_lossy(&output.stderr)));
+        (output.status.code(), report)
+    };
+    let pulse = vec![0.0, 20.0, 0.0, 0.0];
+    let cases = [
+        ("pass", pulse.clone(), Some(25.0), Some(1.0), "positive", 0),
+        ("peak too high", pulse.clone(), Some(10.0), Some(1.0), "positive", 1),
+        ("pulse too wide", pulse.clone(), None, Some(1e-9), "absolute", 1),
+        ("missing flank", vec![0.0, 20.0, 20.0, 20.0], Some(25.0), Some(1.0), "positive", 2),
+        (
+            "failure outranks missing flank",
+            vec![0.0, 20.0, 20.0, 20.0],
+            Some(10.0),
+            Some(1.0),
+            "positive",
+            1,
+        ),
+        ("negative pulse", vec![0.0, -20.0, 0.0, 0.0], Some(25.0), Some(1.0), "negative", 0),
+        ("flat baseline", vec![0.0; 4], Some(25.0), None, "positive", 0),
+        ("missing sample", vec![0.0, 20.0, f64::NAN, 0.0], Some(25.0), None, "positive", 2),
+    ];
+    for (case, values, peak_max, width_max, polarity, expected_exit) in cases {
+        let mut ds = dataset();
+        ds.channels[0].name = "Current".into();
+        ds.channels[0].values = values;
+        export::write_dataset(&ds, &input, &ExportOptions::default()).unwrap();
+        let limits = serde_json::json!({"peak_max": peak_max, "width_max_s": width_max});
+        let settings = serde_json::json!({
+            "schema_version": 1, "name": "Parity", "revision": "1",
+            "channels": [{"name": "Current", "unit": "A", "polarity": polarity, "limits": limits}]
+        });
+        std::fs::write(&profile, serde_json::to_vec(&settings).unwrap()).unwrap();
+
+        let mut arguments = vec!["--channel".to_string(), "Current".into(), "--polarity".into(), polarity.into()];
+        for (flag, limit) in [("--peak-max", peak_max), ("--width-max", width_max)] {
+            arguments.extend(limit.map(|limit| [flag.to_string(), limit.to_string()]).into_iter().flatten());
+        }
+        let (single_exit, single) = run(&arguments.iter().map(String::as_str).collect::<Vec<_>>());
+        let (profile_exit, profile_report) = run(&["--profile", profile.to_str().unwrap()]);
+        let channel = &profile_report["channels"][0];
+        assert_eq!(single_exit, Some(expected_exit), "{case}: {single}");
+        assert_eq!(profile_exit, Some(expected_exit), "{case}: {profile_report}");
+        assert_eq!(single["checks"], channel["checks"], "{case}");
+        for field in ["sample_index", "signed_peak", "peak_excursion", "width_s"] {
+            assert_eq!(single["measurement"][field], channel["measured"][field], "{case}: {field}");
+        }
+    }
 }

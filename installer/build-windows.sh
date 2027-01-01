@@ -62,7 +62,7 @@ for doc in README.md LICENSE THIRD_PARTY_NOTICES.md docs/FORMAT_SUPPORT.md \
     docs/screenshots/v095_07_stromstoss.png docs/screenshots/v095_08_powercurve.png; do
     install -D -m 644 -- "$repo_dir/$doc" "$stage_dir/$doc"
 done
-python3 "$repo_dir/installer/collect-licenses.py" "$stage_dir/THIRD_PARTY_LICENSES.txt"
+python3 "$repo_dir/installer/collect-licenses.py" "$stage_dir/THIRD_PARTY_LICENSES.txt" --target "$target"
 installer_file="$target_dir/installer/Didi-Scientific-IMC-Suite-Setup-$app_version-x64.msi"
 wixl --arch x64 -D "AppVersion=$app_version" -D "SourceDir=$stage_dir" \
     "$repo_dir/installer/ScientificSuite-linux-cross.wxs" -o "$installer_file"

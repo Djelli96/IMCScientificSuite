@@ -1,5 +1,6 @@
 //! Hauptfenster: Werkzeugleiste, Datei-/Kanal-Leiste, Register und Statuszeile.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -7,9 +8,12 @@ use anyhow::Result;
 use eframe::egui::{self, RichText};
 
 use super::plot_view::Textures;
-use super::state::{AppState, LoadedData, LogLevel, Tab};
+use super::source::{AnalysisContext, AnalysisInput, Parameter, manual_rate_note};
+use super::state::{AppState, LoadedData, LogLevel, Tab, WorkMark};
 use super::tabs;
 use super::worker::{Output, Worker};
+use crate::analysis::Signal;
+use crate::data::{Channel, Dataset};
 use crate::io::{self, Loaded};
 use crate::locale::Language;
 use crate::report::{AnalysisOutput, fmt_num};
@@ -26,10 +30,24 @@ pub struct App {
     preview: super::preview::PreviewDialog,
     import_selection: Option<super::selective_import::ImportDialog>,
     requested_imc3_preview: Option<PathBuf>,
+    imports: HashMap<u64, ImportRequest>,
+    confirm_close: bool,
+    /// Beenden ohne Rückfrage zum Bericht
+    pub(super) close_confirmed: bool,
     #[cfg(windows)]
     studio: super::studio::StudioDialog,
     pub(super) showcase: Option<super::showcase::Showcase>,
 }
+
+/// Arbeitsstand bei der Anforderung eines Imports: Nur wenn seitdem nichts geschehen ist,
+/// wechselt die Anzeige zur neuen Datei.
+struct ImportRequest {
+    mark: WorkMark,
+    select: bool,
+}
+
+/// Höchstens so viele Importwarnungen einzeln ins Protokoll (es fasst 500 Zeilen).
+const LOGGED_WARNINGS: usize = 50;
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
@@ -52,6 +70,13 @@ impl App {
             ),
         );
         Self {
+            showcase: super::showcase::Showcase::from_env(),
+            ..Self::with_state(ctx, state)
+        }
+    }
+
+    fn with_state(ctx: egui::Context, state: AppState) -> Self {
+        Self {
             state,
             worker: Worker::default(),
             textures: Textures::default(),
@@ -62,26 +87,118 @@ impl App {
             preview: Default::default(),
             import_selection: None,
             requested_imc3_preview: None,
+            imports: HashMap::new(),
+            confirm_close: false,
+            close_confirmed: false,
             #[cfg(windows)]
             studio: Default::default(),
-            showcase: super::showcase::Showcase::from_env(),
+            showcase: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test() -> Self {
+        Self::with_state(egui::Context::default(), AppState::default())
+    }
+
+    /// Wartet auf alle Hintergrundjobs und übernimmt ihre Ergebnisse.
+    #[cfg(test)]
+    pub(super) fn finish_jobs(&mut self) {
+        while self.worker.busy() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            self.handle_finished();
         }
     }
 
     /// Startet eine Analyse im Hintergrund; Ergebnis erscheint im Ergebnisbereich.
-    pub fn analyze(&mut self, title: impl Into<String>, job: impl FnOnce() -> Result<Vec<AnalysisOutput>> + Send + 'static) {
-        let Some(data) = self.state.active_data() else { return };
-        let revision = data.revision.clone();
-        self.spawn_analysis(title, move || Ok(Output::Results { revision, items: job()? }));
+    /// `used` und `parameters` dokumentieren Eingangskanäle und Einstellungen im Ergebnis.
+    pub fn analyze(
+        &mut self,
+        title: impl Into<String>,
+        used: &[usize],
+        parameters: Vec<Parameter>,
+        job: impl FnOnce(&AnalysisInput) -> Result<Vec<AnalysisOutput>> + Send + 'static,
+    ) {
+        let Some(input) = self.state.analysis_input() else { return };
+        self.analyze_input(title, input, used, parameters, job);
     }
 
-    pub fn spawn_analysis(&mut self, title: impl Into<String>, job: impl FnOnce() -> Result<Output> + Send + 'static) {
-        self.state.invalidate_analysis();
+    /// Wie [`App::analyze`], jedoch mit angepassten Eingangsdaten.
+    pub fn analyze_input(
+        &mut self,
+        title: impl Into<String>,
+        input: AnalysisInput,
+        used: &[usize],
+        parameters: Vec<Parameter>,
+        job: impl FnOnce(&AnalysisInput) -> Result<Vec<AnalysisOutput>> + Send + 'static,
+    ) {
+        let Some(data) = self.state.active_data() else { return };
+        let revision = data.revision.clone();
+        let context = AnalysisContext::new(data, input, used, parameters);
+        self.spawn_analysis(title, move || {
+            let mut items = job(&context.input)?;
+            let source = context.document(&mut items);
+            Ok(Output::Results { revision, items, source })
+        });
+    }
+
+    /// Analyse des Hauptkanals als äquidistantes Signal.
+    pub fn analyze_primary(
+        &mut self,
+        title: impl Into<String>,
+        parameters: Vec<Parameter>,
+        job: impl FnOnce(Signal) -> Result<Vec<AnalysisOutput>> + Send + 'static,
+    ) {
+        let index = self.state.primary;
+        self.analyze(title, &[index], parameters, move |input| job(input.signal(index)?));
+    }
+
+    /// Berechnet einen neuen Kanal der aktiven Messung, wahlweise mit Ergebnisbericht.
+    pub fn derive_channel(
+        &mut self,
+        title: impl Into<String>,
+        parameters: Vec<Parameter>,
+        job: impl FnOnce(&AnalysisInput) -> Result<(Channel, Option<AnalysisOutput>)> + Send + 'static,
+    ) {
+        let Some(data) = self.state.active_data() else { return };
+        let Some(input) = self.state.analysis_input() else { return };
+        let revision = data.revision.clone();
+        let mut context = AnalysisContext::new(data, input, &[self.state.primary], parameters);
+        self.spawn_analysis(title, move || {
+            let (mut channel, mut result) = job(&context.input)?;
+            context.use_inputs_of(&channel);
+            if let Some((rate, _)) = context.manual_rate() {
+                channel.comment = format!("{}; {}", channel.comment, manual_rate_note(rate));
+                channel.metadata.properties.insert("manual_sample_rate_hz".into(), rate.to_string());
+            }
+            let source = context.document(result.as_mut_slice());
+            Ok(Output::NewChannel {
+                revision,
+                channel: Box::new(channel),
+                result,
+                source,
+            })
+        });
+    }
+
+    /// Das bisherige Ergebnis bleibt sichtbar, bis das neue vorliegt.
+    fn spawn_analysis(&mut self, title: impl Into<String>, job: impl FnOnce() -> Result<Output> + Send + 'static) {
+        self.state.analysis_error = None;
         self.state.last_analysis_job = Some(self.worker.spawn(&self.ctx, title, job));
     }
 
     pub fn spawn(&mut self, title: impl Into<String>, job: impl FnOnce() -> Result<Output> + Send + 'static) {
         self.worker.spawn(&self.ctx, title, job);
+    }
+
+    /// Reiht einen Import ein. `select` nur für die erste von mehreren gemeinsam geöffneten Dateien.
+    fn spawn_import(&mut self, title: impl Into<String>, select: bool, job: impl FnOnce() -> Result<LoadedData> + Send + 'static) {
+        let request = ImportRequest {
+            mark: self.state.work_mark(),
+            select,
+        };
+        let id = self.worker.enqueue_import(&self.ctx, title, move || Ok(Output::Loaded(Box::new(job()?))));
+        self.imports.insert(id, request);
     }
 
     pub fn open_dialog(&mut self) {
@@ -100,24 +217,21 @@ impl App {
             .add_filter("WAV", &["wav"])
             .pick_files()
         {
-            for p in paths {
-                self.load_path(p);
-            }
+            self.load_paths(paths);
         }
     }
 
-    pub fn load_path(&mut self, path: PathBuf) {
+    pub fn load_paths(&mut self, paths: Vec<PathBuf>) {
+        for (number, path) in paths.into_iter().enumerate() {
+            self.load_path(path, number == 0);
+        }
+    }
+
+    fn load_path(&mut self, path: PathBuf, select: bool) {
         let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-        self.spawn(tr_fmt!("Lade {name}", "Loading {name}"), move || {
-            let data = match io::load(&path)? {
-                Loaded::Dataset(ds, reports) => LoadedData {
-                    path,
-                    ds: Arc::new(ds),
-                    revision: Arc::new(()),
-                    reports,
-                    table: None,
-                    table_cfg: Default::default(),
-                },
+        self.spawn_import(tr_fmt!("Lade {name}", "Loading {name}"), select, move || {
+            Ok(match io::load(&path)? {
+                Loaded::Dataset(ds, reports) => LoadedData::new(path, ds, reports),
                 Loaded::Table(t) => {
                     let mut cfg = t.suggest_config();
                     let ds = match t.to_dataset(&cfg) {
@@ -135,24 +249,17 @@ impl App {
                         }
                         result => result?,
                     };
-                    LoadedData {
-                        path,
-                        ds: Arc::new(ds),
-                        revision: Arc::new(()),
-                        reports: vec![],
-                        table: Some(Arc::new(t)),
-                        table_cfg: cfg,
-                    }
+                    let mut data = LoadedData::new(path, ds, vec![]);
+                    data.table = Some(Arc::new(t));
+                    data.table_cfg = cfg;
+                    data
                 }
-            };
-            Ok(Output::Loaded(Box::new(data)))
+            })
         });
     }
 
     pub fn load_demo(&mut self) {
-        self.spawn(tr!("Beispielmessung laden", "Load sample data"), || {
-            Ok(Output::Loaded(Box::new(LoadedData::demo()?)))
-        });
+        self.spawn_import(tr!("Beispielmessung laden", "Load sample data"), true, LoadedData::demo);
     }
 
     fn preview_imc3(&mut self) {
@@ -172,16 +279,9 @@ impl App {
     }
 
     fn import_imc3_selection(&mut self, choice: super::selective_import::ImportSelection) {
-        self.spawn(tr!("IMC3-Auswahl laden", "Loading IMC3 selection"), move || {
+        self.spawn_import(tr!("IMC3-Auswahl laden", "Loading IMC3 selection"), true, move || {
             let (ds, reports) = io::imc3::read_selected_file(&choice.path, &choice.names, choice.time_window_s)?;
-            Ok(Output::Loaded(Box::new(LoadedData {
-                path: choice.path,
-                ds: Arc::new(ds),
-                revision: Arc::new(()),
-                reports,
-                table: None,
-                table_cfg: Default::default(),
-            })))
+            Ok(LoadedData::new(choice.path, ds, reports))
         });
     }
 
@@ -199,12 +299,13 @@ impl App {
                         self.import_selection = Some(super::selective_import::ImportDialog::new(path, rows));
                     }
                 }
-                Ok(Output::Results { revision, items: r }) => {
+                Ok(Output::Results { revision, items: r, source }) => {
                     if !self.accepts_analysis(f.job_id, &revision) {
                         continue;
                     }
                     let n = r.len();
-                    self.state.set_results(r);
+                    self.state.last_analysis_job = None;
+                    self.state.set_results(r, &source);
                     self.textures.clear();
                     self.state.log(
                         LogLevel::Info,
@@ -216,40 +317,25 @@ impl App {
                         ),
                     );
                 }
-                Ok(Output::Loaded(d)) => {
-                    let ds = &d.ds;
-                    self.state.log(
-                        LogLevel::Info,
-                        tr_fmt!(
-                            "Geladen{took}: {} – {} ({} {})",
-                            "Loaded{took}: {} – {} ({} {})",
-                            d.path.file_name().unwrap_or_default().to_string_lossy(),
-                            ds.format,
-                            ds.channels.len(),
-                            if ds.channels.len() == 1 {
-                                tr!("Kanal", "channel")
-                            } else {
-                                tr!("Kanäle", "channels")
-                            }
-                        ),
-                    );
-                    for n in ds.notes.iter().filter(|n| {
-                        ["Warn", "Achtung", "übersprungen", "angenommen", "skipped", "assumed"]
-                            .iter()
-                            .any(|marker| n.contains(marker))
-                    }) {
-                        self.state.log(LogLevel::Warn, n.clone());
-                    }
-                    self.state.files.push(*d);
-                    self.state.select_file(self.state.files.len() - 1);
-                    self.state.tab = Tab::Data;
+                Ok(Output::Loaded(mut data)) => {
+                    data.import_id = f.job_id;
+                    self.finish_import(f.job_id, *data, &took);
                 }
                 Ok(Output::TableConverted { revision, config, dataset }) => {
                     if self.state.apply_table(&revision, &config, *dataset) {
                         self.state.log(LogLevel::Info, tr!("Tabellenzeitachse übernommen", "Applied table time axis"));
                     }
                 }
-                Ok(Output::NewChannel { revision, channel, result }) => {
+                Ok(Output::NewChannel {
+                    revision,
+                    channel,
+                    result,
+                    source,
+                }) => {
+                    let accepted = self.accepts_analysis(f.job_id, &revision);
+                    if self.state.last_analysis_job == Some(f.job_id) {
+                        self.state.last_analysis_job = None;
+                    }
                     let Some(name) = self.state.append_channel(&revision, *channel) else {
                         self.state.log(
                             LogLevel::Warn,
@@ -264,9 +350,9 @@ impl App {
                     self.state
                         .log(LogLevel::Info, tr_fmt!("Neuer Kanal „{name}“ angelegt{took}", "Created channel “{name}”{took}"));
                     if let Some(r) = result
-                        && self.accepts_analysis(f.job_id, &revision)
+                        && accepted
                     {
-                        self.state.set_results(vec![r]);
+                        self.state.set_results(vec![r], &source);
                         self.textures.clear();
                     }
                 }
@@ -275,6 +361,11 @@ impl App {
                     self.acceptance.finished_export(&f.title, &p);
                     self.state.log(LogLevel::Info, tr_fmt!("Gespeichert{took}: {}", "Saved{took}: {}", p.display()));
                 }
+                Ok(Output::ReportExported { path, version }) => {
+                    self.state.report_exported(version);
+                    self.state
+                        .log(LogLevel::Info, tr_fmt!("Gespeichert{took}: {}", "Saved{took}: {}", path.display()));
+                }
                 Ok(Output::TestEvaluated(report)) => {
                     self.acceptance.finished_evaluation(report);
                     self.state.log(LogLevel::Info, tr_fmt!("{} fertig{took}", "{} finished{took}", f.title));
@@ -282,9 +373,81 @@ impl App {
                 Err(e) => {
                     let error = format!("{}: {e:#}", f.title);
                     self.acceptance.failed(&f.title, &error);
-                    self.state.log(LogLevel::Error, error);
+                    self.imports.remove(&f.job_id);
+                    if self.state.last_analysis_job == Some(f.job_id) {
+                        self.state.last_analysis_job = None;
+                        self.state.fail_analysis(error);
+                    } else {
+                        self.state.log(LogLevel::Error, error);
+                    }
                 }
             }
+        }
+    }
+
+    fn finish_import(&mut self, job_id: u64, data: LoadedData, took: &str) {
+        let name = data.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        self.state.log(
+            LogLevel::Info,
+            tr_fmt!(
+                "Geladen{took}: {name} – {} ({} {})",
+                "Loaded{took}: {name} – {} ({} {})",
+                data.ds.format,
+                data.ds.channels.len(),
+                if data.ds.channels.len() == 1 {
+                    tr!("Kanal", "channel")
+                } else {
+                    tr!("Kanäle", "channels")
+                }
+            ),
+        );
+        self.log_import_warnings(&data.ds);
+
+        let before = self.state.work_mark();
+        let select = self
+            .imports
+            .remove(&job_id)
+            .is_some_and(|request| request.select && request.mark == before && before.is_idle());
+        let had_file = self.state.active.is_some();
+        self.state.insert_file(data, select);
+        if select || !had_file {
+            self.state.tab = Tab::Data;
+            // Weitere gleichzeitig angeforderte Dateien vergleichen mit dem neuen Stand.
+            for request in self.imports.values_mut().filter(|request| request.mark == before) {
+                request.mark = self.state.work_mark();
+            }
+        } else {
+            self.state.log(
+                LogLevel::Info,
+                tr_fmt!(
+                    "{name} steht links in der Liste bereit. Die aktuelle Messung bleibt ausgewählt.",
+                    "{name} is available in the list on the left. The current measurement stays selected."
+                ),
+            );
+        }
+    }
+
+    fn log_import_warnings(&mut self, ds: &Dataset) {
+        let warnings = &ds.metadata.import_warnings;
+        // Ältere Hinweise ohne Warnkennung nur bei eindeutigem Wortlaut.
+        let notes = ds.notes.iter().filter(|note| {
+            !warnings.contains(note)
+                && ["Warn", "Achtung", "übersprungen", "ausgelassen", "angenommen", "skipped", "assumed"]
+                    .iter()
+                    .any(|marker| note.contains(marker))
+        });
+        let total = warnings.len();
+        for warning in warnings.iter().take(LOGGED_WARNINGS).chain(notes.take(LOGGED_WARNINGS)) {
+            self.state.log(LogLevel::Warn, warning.clone());
+        }
+        if total > 0 {
+            self.state.log(
+                LogLevel::Warn,
+                tr_fmt!(
+                    "{total} Importwarnungen – Einzelheiten unter Messdaten",
+                    "{total} import warnings – see Measurements for details"
+                ),
+            );
         }
     }
 
@@ -393,6 +556,10 @@ impl App {
             if self.worker.busy() {
                 ui.spinner();
                 ui.label(self.worker.running.join(" · "));
+                let waiting = self.worker.waiting_imports();
+                if waiting > 0 {
+                    ui.weak(tr_fmt!("{waiting} Dateien warten", "{waiting} files waiting"));
+                }
                 ui.separator();
             }
             if let Some(l) = self.state.log.last() {
@@ -451,10 +618,11 @@ impl App {
             st.close_file(i);
         }
         st.sync_selection();
-        let Some(ds) = st.dataset() else {
+        let Some((ds, revision)) = st.active_data().map(|data| (data.ds.clone(), data.revision.clone())) else {
             ui.weak(tr!("Dateien hierher ziehen", "Drop files here"));
             return;
         };
+        self.curve_cache.select(&revision);
         ui.add_space(12.0);
         ui.horizontal(|ui| {
             ui.strong(tr!("KANÄLE", "CHANNELS"));
@@ -491,7 +659,7 @@ impl App {
                         for i in indices {
                             let ch = &ds.channels[i];
                             ui.horizontal(|ui| {
-                                ui.colored_label(super::curve::COLORS[i % super::curve::COLORS.len()], "━");
+                                ui.colored_label(super::curve::channel_color(i), "━");
                                 if let Some(checked) = st.checked.get_mut(i) {
                                     ui.checkbox(checked, "");
                                 }
@@ -532,10 +700,17 @@ impl App {
             ui.label(format!(
                 "{} · {}",
                 ch.unit,
-                ch.sample_rate()
+                self.curve_cache
+                    .sample_rate(st.primary, ch)
                     .map(|f| format!("{} Hz", fmt_num(f)))
                     .unwrap_or_else(|| tr!("Zeitbasis unbekannt", "Unknown time base").into())
             ));
+            if let Some(rate) = st.fs_override() {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    tr_fmt!("Manuelle Abtastrate: {} Hz", "Manual sample rate: {} Hz", fmt_num(rate)),
+                );
+            }
             if let Some(x) = ds.channels.get(st.secondary) {
                 ui.weak(format!("X: {} [{}]", x.name, x.unit));
             }
@@ -549,14 +724,57 @@ impl App {
                     ui.label(&ch.comment);
                 }
                 let rate = st.fs_override();
-                ui.checkbox(&mut st.fs_override_on, tr!("Abtastrate manuell", "Manual sample rate"));
+                ui.checkbox(&mut st.fs_override_on, tr!("Abtastrate manuell", "Manual sample rate"))
+                    .on_hover_text(tr!(
+                        "Gilt in allen Auswertungen für diesen Kanal und alle Kanäle mit demselben Zeitraster. Kurvenansicht und Datenexport zeigen die Zeitachse der Datei.",
+                        "Applies to this channel and every channel with the same time grid in all analyses. The curve view and data export keep the time axis of the file."
+                    ));
                 if st.fs_override_on {
-                    ui.add(egui::DragValue::new(&mut st.fs_override).range(0.001..=1e9).suffix(" Hz"));
+                    ui.add(super::number::drag(&mut st.fs_override).range(0.001..=1e9).suffix(" Hz"));
                 }
                 if st.fs_override() != rate {
                     st.invalidate_analysis();
                 }
             });
+        }
+    }
+}
+
+impl App {
+    /// Hält das Schließen an, solange der Bericht nicht exportierte Abschnitte enthält.
+    fn check_close(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.close_confirmed && self.state.report_unsaved() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.confirm_close = true;
+        }
+        if !self.confirm_close {
+            return;
+        }
+        let response = egui::Modal::new(egui::Id::unique("confirm-close")).show(ctx, |ui| {
+            ui.set_max_width(440.0);
+            ui.heading(tr!("Bericht nicht gespeichert", "Report not saved"));
+            ui.label(tr_fmt!(
+                "Der Bericht enthält {} Abschnitte mit Änderungen seit dem letzten Export. Beim Beenden gehen sie verloren.",
+                "The report contains {} sections with changes since the last export. They are lost when the program closes.",
+                self.state.report.len()
+            ));
+            ui.horizontal(|ui| {
+                if ui.button(tr!("Zum Bericht", "Go to report")).clicked() {
+                    self.state.tab = Tab::Report;
+                    ui.close();
+                }
+                if ui.button(tr!("Abbrechen", "Cancel")).clicked() {
+                    ui.close();
+                }
+                if ui.button(tr!("Ohne Speichern beenden", "Close without saving")).clicked() {
+                    self.close_confirmed = true;
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    ui.close();
+                }
+            });
+        });
+        if response.should_close() {
+            self.confirm_close = false;
         }
     }
 }
@@ -581,9 +799,8 @@ impl eframe::App for App {
         self.handle_finished();
 
         let dropped: Vec<PathBuf> = ui.ctx().input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
-        for p in dropped {
-            self.load_path(p);
-        }
+        self.load_paths(dropped);
+        self.check_close(ui.ctx());
 
         egui::Panel::top("toolbar").show(ui, |ui| {
             ui.add_space(3.0);
@@ -689,6 +906,298 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::data::XAxis;
+    use crate::report::Value;
+    use std::f64::consts::PI;
+
+    fn channel(name: &str, unit: &str, rate: f64, values: Vec<f64>) -> Channel {
+        Channel {
+            name: name.into(),
+            unit: unit.into(),
+            comment: String::new(),
+            values,
+            x: XAxis::Uniform { dx: rate.recip(), x0: 0.0 },
+            x_is_time: true,
+            x_unit: "s".into(),
+            source_x_unit: "s".into(),
+            metadata: Default::default(),
+        }
+    }
+
+    fn open(app: &mut App, name: &str, channels: Vec<Channel>) {
+        let ds = Dataset {
+            source: name.into(),
+            channels,
+            ..Default::default()
+        };
+        let mut data = LoadedData::new(name.into(), ds, vec![]);
+        data.import_id = app.state.files.len() as u64;
+        app.state.insert_file(data, true);
+    }
+
+    fn sine(frequency: f64, rate: f64, amplitude: f64, phase: f64) -> Vec<f64> {
+        (0..20_000)
+            .map(|i| amplitude * (2.0 * PI * frequency * i as f64 / rate + phase).sin())
+            .collect()
+    }
+
+    fn value(app: &App, result: usize, label: &str) -> f64 {
+        let rows = app.state.results[result].output.tables.iter().flat_map(|table| &table.rows);
+        rows.filter(|row| row[0] == Value::Text(label.into()))
+            .find_map(|row| if let Value::Num(v) = row[1] { Some(v) } else { None })
+            .unwrap_or_else(|| panic!("{label}: {}", app.state.results[result].output.to_text()))
+    }
+
+    fn text(app: &App) -> String {
+        app.state.results[0].output.to_text()
+    }
+
+    /// Die Datei nennt 1 kHz, tatsächlich wurde mit 10 kHz aufgezeichnet.
+    fn app_with_wrong_file_rate() -> App {
+        let mut app = App::for_test();
+        let (u, i) = (sine(50.0, 10_000.0, 325.0, 0.0), sine(50.0, 10_000.0, 10.0, -0.5));
+        open(&mut app, "netz.raw", vec![channel("U", "V", 1000.0, u), channel("I", "A", 1000.0, i)]);
+        app.state.fs_override_on = true;
+        app.state.fs_override = 10_000.0;
+        app
+    }
+
+    #[test]
+    fn manual_sample_rate_reaches_analyses_of_two_channels() {
+        let mut app = app_with_wrong_file_rate();
+        tabs::run_power(&mut app);
+        app.finish_jobs();
+        assert!((value(&app, 0, "Frequenz") - 50.0).abs() < 0.01);
+        assert!((value(&app, 0, "Energie über Messdauer") - 0.792).abs() < 0.01);
+        assert!(text(&app).contains("U, I"));
+
+        tabs::run_pulse(&mut app);
+        app.finish_jobs();
+        assert!((value(&app, 0, "Pulsbreite") - 0.006_666).abs() < 1e-4);
+
+        tabs::run_curve(&mut app);
+        app.finish_jobs();
+        assert!(app.state.analysis_error.is_none());
+        assert!(text(&app).contains("Manuelle Abtastrate"));
+    }
+
+    #[test]
+    fn manual_sample_rate_reaches_calculated_channels() {
+        let mut app = app_with_wrong_file_rate();
+        app.state.p.calc_formula = "diff([U])".into();
+        app.state.p.calc_name = "dU".into();
+        tabs::run_calculator(&mut app);
+        app.finish_jobs();
+        let derived = app.state.files[0].ds.find("dU").unwrap();
+        assert_eq!(derived.sample_rate(), Some(10_000.0));
+        assert!(derived.is_derived() && derived.comment.contains("10000"));
+        let peak = derived.values.iter().copied().fold(0.0, f64::max);
+        assert!((peak / (325.0 * 2.0 * PI * 50.0) - 1.0).abs() < 0.01, "{peak}");
+    }
+
+    #[test]
+    fn manual_sample_rate_reaches_resampling_correlation_and_order_tracking() {
+        let mut app = app_with_wrong_file_rate();
+        app.state.p.resample_rate_hz = 5000.0;
+        tabs::run_resampling(&mut app);
+        app.finish_jobs();
+        let resampled = app.state.files[0].ds.channels.last().unwrap();
+        assert_eq!(resampled.len(), 10_000);
+
+        // Zeitversatz zweier gleicher Impulse: 50 Werte sind bei 10 kHz 5 ms.
+        let pulse = |at: usize| (0..2000).map(|i| f64::from(u8::from((at..at + 20).contains(&i)))).collect();
+        open(
+            &mut app,
+            "impuls.raw",
+            vec![channel("links", "g", 1000.0, pulse(500)), channel("rechts", "g", 1000.0, pulse(550))],
+        );
+        app.state.fs_override_on = true;
+        app.state.fs_override = 10_000.0;
+        tabs::run_cross_correlation(&mut app);
+        app.finish_jobs();
+        assert!(app.state.analysis_error.is_none());
+        assert!((value(&app, 0, "Zeitversatz").abs() - 0.005).abs() < 1e-6, "{}", text(&app));
+
+        // 50-Hz-Schwingung bei 25 Umdrehungen je Sekunde ist 2. Ordnung.
+        let tacho = (0..20_000).map(|i| if i % 400 < 40 { 5.0 } else { 0.0 }).collect();
+        open(
+            &mut app,
+            "welle.raw",
+            vec![channel("a", "g", 1000.0, sine(50.0, 10_000.0, 1.0, 0.0)), channel("Tacho", "V", 1000.0, tacho)],
+        );
+        app.state.fs_override_on = true;
+        app.state.fs_override = 10_000.0;
+        app.state.p.order_use_tacho = true;
+        tabs::run_order_analysis(&mut app);
+        app.finish_jobs();
+        assert!(app.state.analysis_error.is_none(), "{:?}", app.state.analysis_error);
+        assert!(text(&app).contains("1500"), "{}", text(&app));
+    }
+
+    #[test]
+    fn pulse_result_states_window_and_baseline_and_a_new_file_starts_without_them() {
+        let mut app = App::for_test();
+        open(&mut app, "a.raw", vec![channel("I", "A", 1000.0, vec![0.0, 1.0, 0.0])]);
+        app.state.p.pulse_limit_range = true;
+        app.state.p.pulse_baseline = 0.25;
+        tabs::run_pulse(&mut app);
+        app.finish_jobs();
+        assert!(text(&app).contains("Zeitfenster: 0 … 1 s; Grundwert: 0,25 A."), "{}", text(&app));
+
+        let mut values = vec![0.1; 20_000];
+        (values[500], values[15_000]) = (5.0, 250.0);
+        open(&mut app, "b.raw", vec![channel("I", "A", 1000.0, values)]);
+        tabs::run_pulse(&mut app);
+        app.finish_jobs();
+        assert_eq!(value(&app, 0, "Gemessener Spitzenwert"), 250.0);
+        assert!(text(&app).contains("gesamte Aufnahme"));
+    }
+
+    #[test]
+    fn failed_analysis_keeps_the_previous_result_and_shows_the_error() {
+        let mut app = App::for_test();
+        open(&mut app, "a.raw", vec![channel("I", "A", 1000.0, vec![0.0, 1.0, 0.0])]);
+        tabs::run_pulse(&mut app);
+        app.finish_jobs();
+        let shown = app.state.results_id;
+        app.analyze_primary("Test", vec![], |_| anyhow::bail!("zu kurz"));
+        assert_eq!(app.state.results_id, shown);
+        app.finish_jobs();
+        assert_eq!((app.state.results.len(), app.state.results_id), (1, shown));
+        assert_eq!(app.state.analysis_error.as_deref(), Some("Test: zu kurz"));
+        assert!(app.state.last_analysis_job.is_none());
+        tabs::run_pulse(&mut app);
+        app.finish_jobs();
+        assert!(app.state.analysis_error.is_none());
+    }
+
+    #[test]
+    fn finished_import_does_not_interrupt_work_started_meanwhile() {
+        let mut app = App::for_test();
+        open(&mut app, "a.raw", vec![channel("I", "A", 1000.0, vec![0.0, 1.0, 0.0])]);
+        app.worker.skip_job_ids(10);
+        app.load_demo();
+        app.state.checked = vec![true];
+        tabs::run_pulse(&mut app);
+        app.state.tab = Tab::Electrical;
+        app.finish_jobs();
+        assert_eq!((app.state.files.len(), app.state.active), (2, Some(0)));
+        assert_eq!((app.state.tab, app.state.results.len()), (Tab::Electrical, 1));
+        assert_eq!(app.state.checked, [true]);
+
+        // Ohne zwischenzeitliche Eingabe zeigt die App die neue Datei.
+        app.load_demo();
+        app.finish_jobs();
+        assert_eq!((app.state.files.len(), app.state.active, app.state.tab), (3, Some(2), Tab::Data));
+        app.state.select_file(0);
+        assert_eq!(app.state.results.len(), 1);
+    }
+
+    #[test]
+    fn several_files_opened_together_select_the_first_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<_> = (0..5)
+            .map(|number| {
+                let path = dir.path().join(format!("{number}.csv"));
+                // Die erste Datei ist am größten und daher meist zuletzt fertig.
+                let rows = if number == 0 { 20_000 } else { 10 };
+                let body: String = (0..rows).map(|i| format!("{};{}\n", i as f64 * 0.001, i % 7)).collect();
+                std::fs::write(&path, format!("Zeit [s];U [V]\n{body}")).unwrap();
+                path
+            })
+            .collect();
+        let mut app = App::for_test();
+        app.load_paths(paths.clone());
+        app.finish_jobs();
+        let order: Vec<_> = app.state.files.iter().map(|file| file.path.clone()).collect();
+        assert_eq!(order, paths);
+        assert_eq!(app.state.active, Some(0));
+    }
+
+    #[test]
+    fn every_import_warning_is_logged() {
+        let mut app = App::for_test();
+        let mut ds = Dataset::default();
+        ds.warn_import("Kanal 'U': ganzzahlige Rohwerte ohne CR-Key (Skalierung) – Werte sind ADC-Counts".into());
+        ds.warn_import("Channel 'U': truncated Cb buffer: 10/20 bytes".into());
+        ds.notes.push("Kanal U: 1000 Werte".into());
+        app.log_import_warnings(&ds);
+        let warnings: Vec<_> = app.state.log.iter().filter(|line| line.level == LogLevel::Warn).collect();
+        assert_eq!(warnings.len(), 3);
+        assert!(warnings[0].text.contains("ADC-Counts") && warnings[1].text.contains("truncated"));
+        assert!(warnings[2].text.starts_with("2 Importwarnungen"));
+    }
+
+    #[test]
+    fn warnings_and_errors_are_visible_without_opening_the_log() {
+        let visible_text = |app: &mut App| {
+            let ctx = app.ctx.clone();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| tabs::show(ui, app));
+            output.textures_delta.clear();
+            let texts = output.shapes.iter().filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_string()),
+                _ => None,
+            });
+            texts.collect::<Vec<_>>().join("\n")
+        };
+        let mut app = App::for_test();
+        open(&mut app, "a.raw", vec![channel("I", "A", 1000.0, vec![0.0, 1.0, 0.0])]);
+        assert!(!visible_text(&mut app).contains("Importwarnung"));
+        for number in 0..5 {
+            Arc::make_mut(&mut app.state.files[0].ds).warn_import(format!("Rohwerte ohne Skalierung {number}"));
+        }
+        let text = visible_text(&mut app);
+        assert!(
+            text.contains("5 Importwarnungen") && text.contains("Skalierung 0") && text.contains("2 weitere"),
+            "{text}"
+        );
+
+        tabs::run_pulse(&mut app);
+        app.finish_jobs();
+        app.state.tab = Tab::Electrical;
+        app.state.fail_analysis("Test: zu kurz".into());
+        let text = visible_text(&mut app);
+        assert!(
+            text.contains("Auswertung fehlgeschlagen") && text.contains("Test: zu kurz") && text.contains("Stromstoß / Impuls"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn closing_asks_while_the_report_is_not_exported() {
+        let close = |app: &mut App| {
+            let ctx = app.ctx.clone();
+            let mut input = egui::RawInput::default();
+            input
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .events
+                .push(egui::ViewportEvent::Close);
+            let mut output = ctx.run_ui(input, |ui| app.check_close(ui.ctx()));
+            output.textures_delta.clear();
+            output.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .contains(&egui::ViewportCommand::CancelClose)
+        };
+        let mut app = App::for_test();
+        open(&mut app, "a.raw", vec![channel("I", "A", 1000.0, vec![0.0, 1.0, 0.0])]);
+        assert!(!close(&mut app));
+        tabs::run_pulse(&mut app);
+        app.finish_jobs();
+        app.state.report.push(app.state.results[0].clone());
+        app.state.report_changed();
+        assert!(close(&mut app) && app.confirm_close);
+        app.close_confirmed = true;
+        assert!(!close(&mut app));
+        app.close_confirmed = false;
+        app.state.report_exported(app.state.report_version());
+        assert!(!close(&mut app));
+    }
 
     #[test]
     fn accepts_only_the_latest_analysis_for_the_active_revision() {

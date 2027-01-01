@@ -211,6 +211,8 @@ struct Ctx<'a> {
     ds: &'a Dataset,
     base: Option<Channel>,
     inputs: Vec<String>,
+    /// Kanal und Grenzfrequenz, wenn ein schneller Kanal vor dem Ausdünnen gefiltert wurde
+    filtered: Vec<String>,
 }
 
 impl Ctx<'_> {
@@ -285,6 +287,21 @@ impl Ctx<'_> {
                 )
             );
             let breaks = segment_breaks(ch);
+            let filtered = base
+                .dx()
+                .filter(|step| ch.dx().is_some_and(|dx| *step > dx * 1.001))
+                .map(|step| antialias(&xs, &ch.values, &breaks, step))
+                .transpose()?;
+            if let Some(step) = base.dx().filter(|_| filtered.is_some()) {
+                let unit = if base.x_is_time { "Hz".to_string() } else { format!("1/{}", base.x_unit) };
+                self.filtered.push(tr_fmt!(
+                    "{}: Anti-Aliasing-Tiefpass {} {unit}",
+                    "{}: anti-aliasing low-pass {} {unit}",
+                    ch.name,
+                    crate::report::fmt_num(ANTIALIAS_FRACTION / step)
+                ));
+            }
+            let values = filtered.as_deref().unwrap_or(&ch.values);
             Ok(Val::V(
                 base.x_values()
                     .iter()
@@ -292,7 +309,7 @@ impl Ctx<'_> {
                         if *t < xs[0] || *t > xs[xs.len() - 1] {
                             f64::NAN
                         } else {
-                            dsp::interp_with_breaks(*t, &xs, &ch.values, &breaks)
+                            dsp::interp_with_breaks(*t, &xs, values, &breaks)
                         }
                     })
                     .collect(),
@@ -348,12 +365,14 @@ impl Ctx<'_> {
                     "ln" => map1(one(&vals)?, f64::ln),
                     "log" | "log10" => map1(one(&vals)?, f64::log10),
                     "db" => map1(one(&vals)?, |x| 20.0 * x.abs().log10()),
-                    "sign" => map1(one(&vals)?, f64::signum),
+                    // f64::signum(0) wäre 1
+                    "sign" => map1(one(&vals)?, |x| if x == 0.0 { 0.0 } else { x.signum() }),
                     "min" | "max" | "atan2" | "pow" => {
                         ensure!(vals.len() == 2, tr_fmt!("{name}() erwartet zwei Argumente", "{name}() expects two arguments"));
                         let f: fn(f64, f64) -> f64 = match name.as_str() {
-                            "min" => f64::min,
-                            "max" => f64::max,
+                            // f64::min/max würden Fehlwerte durch den anderen Operanden ersetzen
+                            "min" => |x, y| if x.is_nan() || y.is_nan() { f64::NAN } else { x.min(y) },
+                            "max" => |x, y| if x.is_nan() || y.is_nan() { f64::NAN } else { x.max(y) },
                             "atan2" => f64::atan2,
                             _ => f64::powf,
                         };
@@ -388,6 +407,49 @@ impl Ctx<'_> {
             }
         })
     }
+}
+
+/// Grenzfrequenz bezogen auf die Zielrate, wie beim Neuabtasten (`resampling`).
+const ANTIALIAS_FRACTION: f64 = 0.4;
+const ANTIALIAS_ORDER: usize = 6;
+
+/// Tiefpass vor dem Ausdünnen auf das gröbere Raster `step`. Lücken und Segmentgrenzen
+/// trennen die Blöcke. Blöcke ohne gleichmäßiges Raster oder mit zu wenigen Werten für
+/// das Filter werden über ± `step`/2 gemittelt.
+fn antialias(xs: &[f64], values: &[f64], breaks: &[bool], step: f64) -> Result<Vec<f64>> {
+    let mut out = values.to_vec();
+    let mut start = 0;
+    while start < values.len() {
+        if !values[start].is_finite() {
+            start += 1;
+            continue;
+        }
+        let end = (start + 1..values.len()).find(|&i| breaks[i] || !values[i].is_finite()).unwrap_or(values.len());
+        let (x, y) = (&xs[start..end], &values[start..end]);
+        let dx = (x[x.len() - 1] - x[0]) / (x.len().max(2) - 1) as f64;
+        let uniform = x.windows(2).all(|p| ((p[1] - p[0]) - dx).abs() <= 0.05 * dx);
+        if uniform && y.len() > 3 * (ANTIALIAS_ORDER + 1) {
+            if dx < step {
+                out[start..end].copy_from_slice(&dsp::filter::lowpass(y, 1.0 / dx, ANTIALIAS_FRACTION / step, ANTIALIAS_ORDER)?);
+            }
+        } else {
+            let (mut lo, mut hi) = (0, 0);
+            let mut sum = 0.0;
+            for (i, center) in x.iter().enumerate() {
+                while hi < x.len() && x[hi] <= center + 0.5 * step {
+                    sum += y[hi];
+                    hi += 1;
+                }
+                while x[lo] < center - 0.5 * step {
+                    sum -= y[lo];
+                    lo += 1;
+                }
+                out[start + i] = sum / (hi - lo) as f64;
+            }
+        }
+        start = end;
+    }
+    Ok(out)
 }
 
 fn segment_breaks(base: &Channel) -> Vec<bool> {
@@ -507,6 +569,7 @@ pub fn compute(ds: &Dataset, formula: &str, name: &str, unit: &str) -> Result<Ch
         ds,
         base: None,
         inputs: Vec::new(),
+        filtered: Vec::new(),
     };
     let v = ctx.eval(&e)?;
     let base = ctx
@@ -516,7 +579,14 @@ pub fn compute(ds: &Dataset, formula: &str, name: &str, unit: &str) -> Result<Ch
     Ok(Channel {
         name: name.to_string(),
         unit: unit.to_string(),
-        comment: tr_fmt!("berechnet: {formula}", "calculated: {formula}"),
+        comment: {
+            let mut comment = tr_fmt!("berechnet: {formula}", "calculated: {formula}");
+            ctx.filtered.dedup();
+            for note in &ctx.filtered {
+                comment.push_str(&format!(" ({note})"));
+            }
+            comment
+        },
         values,
         x: match &base.x {
             XAxis::Uniform { dx, x0 } => XAxis::Uniform { dx: *dx, x0: *x0 },

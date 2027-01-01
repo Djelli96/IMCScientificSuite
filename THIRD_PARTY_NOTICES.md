@@ -28,5 +28,10 @@ Logos oder Programmkomponenten ausgeliefert. imc und FAMOS sind Marken ihrer
 jeweiligen Inhaber; dies ist kein offizielles imc-Produkt.
 
 Die Installer enthalten zusätzlich THIRD_PARTY_LICENSES.txt mit den im lokalen
-Cargo-Abhängigkeitsbaum auffindbaren Lizenz- und NOTICE-Dateien einschließlich
-der statisch eingebundenen nativen Bibliotheken.
+Cargo-Abhängigkeitsbaum der jeweiligen Plattform auffindbaren Lizenz- und
+NOTICE-Dateien einschließlich der statisch eingebundenen nativen Bibliotheken.
+Dazu gehören die Lizenzen der in die Oberfläche eingebetteten Schriften (Hack,
+Ubuntu Light, Noto Emoji, emoji-icon-font; unter Linux zusätzlich Cantarell).
+Nennt ein Paket nur seine Lizenz, ohne den Text mitzuliefern, verweist die Datei
+auf den enthaltenen Standardtext. Fehlt für ein ausgeliefertes Paket jeder
+Lizenztext, bricht der Paketbau ab.

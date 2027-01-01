@@ -1,0 +1,93 @@
+# Builds the per-user MSI natively, then installs, runs and removes it on the
+# runner. The result is an artifact; nothing is published automatically.
+name: Build and verify Windows installer
+
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths:
+      - 'installer/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/build-windows-release.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-x64:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    env:
+      CARGO_TARGET_DIR: target
+      # Keep in step with ci.yml.
+      RUSTUP_TOOLCHAIN: '1.100.1'
+      # build.ps1 uses the WiX 6 command line.
+      WIX_VERSION: '6.0.2'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install toolchain and WiX
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'The Rust toolchain could not be installed.' }
+          dotnet tool install --global wix --version $env:WIX_VERSION
+          if ($LASTEXITCODE -ne 0) { throw 'WiX could not be installed.' }
+          "$env:USERPROFILE\.dotnet\tools" >> $env:GITHUB_PATH
+
+      - name: Run the tests before packaging
+        run: cargo test --locked --no-default-features
+
+      - name: Build the MSI
+        shell: pwsh
+        run: ./installer/build.ps1
+
+      - name: Check name, version and checksum
+        id: msi
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $packages = @(Get-ChildItem target/installer/*.msi)
+          if ($packages.Count -ne 1) { throw "Expected one MSI, found $($packages.Count)." }
+          $package = $packages[0]
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $expected = "Didi-Scientific-IMC-Suite-Setup-$($env:GITHUB_REF_NAME.TrimStart('v'))-x64.msi"
+            if ($package.Name -ne $expected) { throw "The tag requires $expected, found $($package.Name)." }
+          }
+          $hash = (Get-FileHash -LiteralPath $package.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          # LF line ending, so that sha256sum --check accepts the file as well.
+          [IO.File]::WriteAllText((Join-Path $package.DirectoryName 'SHA256SUMS'), "$hash  $($package.Name)`n")
+          "path=$($package.FullName)" >> $env:GITHUB_OUTPUT
+          "sha256=$hash" >> $env:GITHUB_OUTPUT
+
+      - name: Install, run and remove the package
+        shell: pwsh
+        env:
+          MSI_PATH: ${{ steps.msi.outputs.path }}
+          MSI_SHA256: ${{ steps.msi.outputs.sha256 }}
+        run: |
+          ./installer/validate-msi-windows.ps1 `
+            -CandidatePath $env:MSI_PATH `
+            -CandidateSha256 $env:MSI_SHA256 `
+            -LogDirectory artifacts/logs `
+            -RequireReleaseTools
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows-x64-installer
+          path: |
+            target/installer/*.msi
+            target/installer/SHA256SUMS
+          if-no-files-found: error
+
+      - name: Upload validation logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows-msi-validation
+          path: artifacts/logs/
+          if-no-files-found: warn

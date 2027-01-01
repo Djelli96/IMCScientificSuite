@@ -31,7 +31,7 @@ install -Dm644 examples/acceptance-profile.json "$suite_doc/examples/acceptance-
 for suite_shot in v095_01_daten v095_02_schwingung v095_04_frequenz v095_06_bericht v095_07_stromstoss v095_08_powercurve; do
     install -m644 "docs/screenshots/$suite_shot.png" "$suite_doc/docs/screenshots/"
 done
-CARGO="$suite_cargo" python3 installer/collect-licenses.py "$suite_doc/THIRD_PARTY_LICENSES.txt"
+CARGO="$suite_cargo" python3 installer/collect-licenses.py "$suite_doc/THIRD_PARTY_LICENSES.txt" --target x86_64-unknown-linux-gnu
 install -m644 installer/scientific-suite.svg "$suite_stage/usr/share/icons/hicolor/scalable/apps/scientific-suite.svg"
 install -m644 installer/scientific-suite.desktop "$suite_stage/usr/share/applications/scientific-suite.desktop"
 suite_glibc=$(objdump -T "${suite_tools[@]/#/$suite_target/release/}" | sed -n 's/.*(GLIBC_\([0-9.]*\)).*/\1/p' | sort -V | tail -1)
@@ -42,7 +42,7 @@ Section: science
 Priority: optional
 Architecture: $suite_arch
 Maintainer: Didi Scientific IMC Suite <noreply@users.noreply.github.com>
-Depends: libc6 (>= $suite_glibc), libgcc-s1, libfontconfig1, libfreetype6, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libegl1, libgl1
+Depends: libc6 (>= $suite_glibc), libgcc-s1, libfontconfig1, libfreetype6, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libwayland-egl1, libwayland-cursor0, libegl1, libgl1
 Recommends: xdg-desktop-portal, xdg-desktop-portal-gtk | xdg-desktop-portal-kde, zenity, fonts-dejavu-core
 Homepage: https://github.com/Djelli96/IMCScientificSuite
 Description: Scientific measurement analysis and IMC2/IMC3 conversion

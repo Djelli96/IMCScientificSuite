@@ -10,6 +10,10 @@
 /// `None`, wenn die Einheit keine Zeiteinheit ist (z. B. `Hz` bei Spektren).
 pub fn time_unit_to_seconds(unit: &str) -> Option<f64> {
     let u = normalize_token(unit);
+    // Single capitals are other SI symbols: henry, siemens, electric displacement.
+    if matches!(strip_brackets(unit), "H" | "S" | "D") {
+        return None;
+    }
     let f = match u.as_str() {
         "s" | "sec" | "sek" | "second" | "seconds" | "sekunde" | "sekunden" => 1.0,
         "ms" | "msec" | "msek" | "millisecond" | "milliseconds" | "millisekunde" | "millisekunden" => 1e-3,
@@ -110,7 +114,11 @@ pub fn si_prefix_split(unit: &str) -> Option<(f64, String)> {
 
 /// Kleinbuchstaben, Leerzeichen entfernt, Klammern entfernt.
 fn normalize_token(s: &str) -> String {
-    s.trim().trim_matches(|c| matches!(c, '[' | ']' | '(' | ')' | '{' | '}')).trim().to_lowercase()
+    strip_brackets(s).to_lowercase()
+}
+
+fn strip_brackets(s: &str) -> &str {
+    s.trim().trim_matches(|c| matches!(c, '[' | ']' | '(' | ')' | '{' | '}')).trim()
 }
 
 #[cfg(test)]
@@ -123,6 +131,17 @@ mod tests {
         assert_eq!(time_unit_to_seconds(" ms "), Some(1e-3));
         assert_eq!(time_unit_to_seconds("µs"), Some(1e-6));
         assert_eq!(time_unit_to_seconds("Hz"), None);
+    }
+
+    #[test]
+    fn single_capital_symbols_are_not_time_units() {
+        for unit in ["H", "S", "D", "[H]"] {
+            assert_eq!(time_unit_to_seconds(unit), None, "{unit}");
+        }
+        for (unit, factor) in [("h", 3600.0), ("s", 1.0), ("d", 86_400.0), ("Min", 60.0), ("MS", 1e-3)] {
+            assert_eq!(time_unit_to_seconds(unit), Some(factor), "{unit}");
+        }
+        assert_eq!(detect_time_unit_in_header("X [S]"), None);
     }
 
     #[test]

@@ -62,10 +62,11 @@ pub fn find_peaks(x: &[f64], opt: &PeakOptions) -> Vec<Peak> {
         }
         idx = idx.into_iter().zip(keep).filter(|(_, k)| *k).map(|(v, _)| v).collect();
     }
+    let prominences = prominences(x, &idx);
     let mut peaks: Vec<Peak> = idx
         .into_iter()
-        .map(|k| {
-            let (prom, lb, rb) = prominence(x, k);
+        .zip(prominences)
+        .map(|(k, (prom, lb, rb))| {
             let (w, l, r) = width(x, k, prom, lb, rb, 0.5);
             Peak {
                 index: k,
@@ -83,36 +84,59 @@ pub fn find_peaks(x: &[f64], opt: &PeakOptions) -> Vec<Peak> {
     peaks
 }
 
-/// Prominenz und Basen eines Peaks.
-fn prominence(x: &[f64], k: usize) -> (f64, usize, usize) {
-    let h = x[k];
-    let mut i = k;
-    let mut left_min = h;
-    let mut lb = k;
-    while i > 0 {
-        i -= 1;
-        if x[i] > h {
-            break;
+/// Tiefster Wert zwischen jedem Peak und dem nächsten höheren Wert in Laufrichtung von
+/// `samples`, jeweils mit seiner Position (bei Gleichstand die dem Peak nächste).
+///
+/// Der Stapel hält nur lokale Maxima, die noch von keinem späteren überragt wurden. Jedes
+/// wird höchstens einmal entfernt, der Aufwand wächst daher linear mit der Signallänge.
+fn bases(samples: impl Iterator<Item = (usize, f64)>, peaks: impl Iterator<Item = usize>) -> Vec<(f64, usize)> {
+    const NONE: (f64, usize) = (f64::INFINITY, 0);
+    let mut peaks = peaks.peekable();
+    let mut found = Vec::new();
+    let mut maxima: Vec<(f64, (f64, usize))> = Vec::new();
+    let mut lowest = NONE;
+    let mut previous = f64::NEG_INFINITY;
+    let (mut rising, mut at_peak) = (false, false);
+    let mut settle = |height: f64, mut lowest: (f64, usize), is_peak: bool| {
+        while let Some((_, below)) = maxima.pop_if(|(top, _)| *top <= height) {
+            if below.0 < lowest.0 {
+                lowest = below;
+            }
         }
-        if x[i] < left_min {
-            left_min = x[i];
-            lb = i;
+        maxima.push((height, lowest));
+        if is_peak {
+            found.push(lowest);
         }
+    };
+    for (i, v) in samples.filter(|(_, v)| !v.is_nan()) {
+        if v < previous && rising {
+            settle(previous, lowest, at_peak);
+            (lowest, rising, at_peak) = (NONE, false, false);
+        } else if v > previous {
+            rising = true;
+        }
+        if v <= lowest.0 {
+            lowest = (v, i);
+        }
+        at_peak |= peaks.next_if_eq(&i).is_some();
+        previous = v;
     }
-    let mut i = k;
-    let mut right_min = h;
-    let mut rb = k;
-    while i + 1 < x.len() {
-        i += 1;
-        if x[i] > h {
-            break;
-        }
-        if x[i] < right_min {
-            right_min = x[i];
-            rb = i;
-        }
+    if at_peak {
+        settle(previous, lowest, true);
     }
-    (h - left_min.max(right_min), lb, rb)
+    found
+}
+
+/// Prominenz und Basen aller Peaks (`peaks` aufsteigend).
+fn prominences(x: &[f64], peaks: &[usize]) -> Vec<(f64, usize, usize)> {
+    let left = bases(x.iter().copied().enumerate(), peaks.iter().copied());
+    let mut right = bases(x.iter().copied().enumerate().rev(), peaks.iter().rev().copied());
+    right.reverse();
+    peaks
+        .iter()
+        .zip(left.into_iter().zip(right))
+        .map(|(&k, (l, r))| (x[k] - l.0.max(r.0), l.1, r.1))
+        .collect()
 }
 
 /// Breite auf `rel_height` der Prominenz (wie `peak_widths`).
@@ -142,6 +166,63 @@ fn width(x: &[f64], k: usize, prom: f64, lb: usize, rb: usize, rel: f64) -> (f64
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bisheriges Verfahren: von jedem Peak aus bis zum nächsten höheren Wert laufen.
+    fn prominence(x: &[f64], k: usize) -> (f64, usize, usize) {
+        let h = x[k];
+        let mut i = k;
+        let mut left_min = h;
+        let mut lb = k;
+        while i > 0 {
+            i -= 1;
+            if x[i] > h {
+                break;
+            }
+            if x[i] < left_min {
+                left_min = x[i];
+                lb = i;
+            }
+        }
+        let mut i = k;
+        let mut right_min = h;
+        let mut rb = k;
+        while i + 1 < x.len() {
+            i += 1;
+            if x[i] > h {
+                break;
+            }
+            if x[i] < right_min {
+                right_min = x[i];
+                rb = i;
+            }
+        }
+        (h - left_min.max(right_min), lb, rb)
+    }
+
+    #[test]
+    fn prominences_match_walking_from_each_peak() {
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut random = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for round in 0..4000 {
+            let (len, levels) = (random() % 60, 2 + random() % 12);
+            let x: Vec<f64> = (0..len)
+                .map(|_| match random() % 20 {
+                    0 if round % 2 == 0 => f64::NAN,
+                    1 if round % 5 == 0 => f64::INFINITY,
+                    _ => (random() % levels) as f64,
+                })
+                .collect();
+            let peaks = find_peaks(&x, &PeakOptions::default());
+            let idx: Vec<usize> = peaks.iter().map(|p| p.index).collect();
+            let expected: Vec<_> = idx.iter().map(|&k| prominence(&x, k)).collect();
+            assert_eq!(prominences(&x, &idx), expected, "{x:?}");
+        }
+    }
 
     #[test]
     fn simple_peaks() {

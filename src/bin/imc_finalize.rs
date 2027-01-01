@@ -15,6 +15,7 @@ use anyhow::{Context, Result, bail, ensure};
 use scientific_suite::{
     acceptance::{TestProfile, Verdict, evaluate, verdict_priority_note},
     acceptance_report::{RunIdentity, write_run_json, write_run_pdf},
+    locale::Language,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -42,6 +43,7 @@ struct Args {
 }
 
 fn main() -> ExitCode {
+    Language::from_env().set();
     let args: Vec<OsString> = env::args_os().skip(1).collect();
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         println!("{HELP}\n{}", verdict_priority_note());

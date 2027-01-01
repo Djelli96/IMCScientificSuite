@@ -29,6 +29,7 @@ use crate::data::{Dataset, RawTable};
 
 /// Write beside the destination, then replace it only after the writer and sync succeed.
 /// The temporary path keeps the extension for writers that dispatch by format.
+/// A replaced file keeps its mode; a new one gets the usual 0666 minus umask.
 pub fn write_atomic(path: &Path, f: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     let mut suffix = std::ffi::OsString::new();
@@ -36,10 +37,27 @@ pub fn write_atomic(path: &Path, f: impl FnOnce(&Path) -> Result<()>) -> Result<
         suffix.push(".");
         suffix.push(ext);
     }
-    let temp = tempfile::Builder::new().prefix(".tmp-").suffix(&suffix).tempfile_in(parent)?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".tmp-").suffix(&suffix);
+    #[cfg(unix)]
+    let existing_mode = {
+        use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+        let mode = std::fs::metadata(path).ok().map(|metadata| metadata.permissions().mode() & 0o777);
+        if mode.is_none() {
+            // The operating system subtracts the umask when creating the file.
+            // Replacements stay private until the mode is copied below.
+            builder.permissions(Permissions::from_mode(0o666));
+        }
+        mode.map(Permissions::from_mode)
+    };
+    let temp = builder.tempfile_in(parent)?;
     f(temp.path())?;
     // Reopen the path because the callback may itself atomically replace it.
     std::fs::OpenOptions::new().write(true).open(temp.path())?.sync_all()?;
+    #[cfg(unix)]
+    if let Some(mode) = existing_mode {
+        std::fs::set_permissions(temp.path(), mode)?;
+    }
     temp.into_temp_path()
         .persist(path)
         .with_context(|| tr_fmt!("Datei '{}' konnte nicht ersetzt werden", "Could not replace file '{}'", path.display()))?;

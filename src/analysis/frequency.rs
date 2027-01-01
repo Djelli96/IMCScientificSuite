@@ -44,13 +44,19 @@ pub fn spectrum(x: &[f64], fs: f64, window: Window, n_harmonics: usize) -> Spect
     } else {
         0
     };
-    // Frequenz per Parabel-Interpolation verfeinern (Auflösung besser als df)
+    // Frequenz und Amplitude liegen meist zwischen zwei Linien: über die Nachbarlinien
+    // und das bekannte Fensterspektrum verfeinern.
     let df = fs / n as f64;
-    let f0 = if amp[k] > 0.0 { refine_peak(&amp, k) * df } else { f64::NAN };
-    let harmonics = harmonics(&freq, &amp, f0, n_harmonics, 0.03, df);
+    let (offset, dominant_amp) = refine_peak(&amp, k, window);
+    let f0 = if amp[k] > 0.0 { (k as f64 + offset) * df } else { f64::NAN };
+    let mut harmonics = harmonics(&freq, &amp, f0, n_harmonics, 0.03, df);
+    for h in &mut harmonics {
+        h.amplitude = refine_peak(&amp, (h.measured / df).round() as usize, window).1;
+        h.relative = h.amplitude / dominant_amp;
+    }
     Spectrum {
         dominant_freq: f0,
-        dominant_amp: amp[k],
+        dominant_amp,
         harmonics,
         freq,
         amp,
@@ -59,17 +65,12 @@ pub fn spectrum(x: &[f64], fs: f64, window: Window, n_harmonics: usize) -> Spect
     }
 }
 
-fn refine_peak(a: &[f64], k: usize) -> f64 {
-    if k == 0 || k + 1 >= a.len() {
-        return k as f64;
+/// Versatz in Linien und Amplitude. Ohne lokales Maximum (Rand, Flanke) unverändert.
+fn refine_peak(a: &[f64], k: usize, window: Window) -> (f64, f64) {
+    if k < 2 || k + 2 >= a.len() || a[k] < a[k - 1] || a[k] < a[k + 1] {
+        return (0.0, a.get(k).copied().unwrap_or(f64::NAN));
     }
-    let (l, c, r) = (a[k - 1], a[k], a[k + 1]);
-    let d = l - 2.0 * c + r;
-    if c < l || c < r || d.abs() < 1e-300 {
-        k as f64
-    } else {
-        k as f64 + 0.5 * (l - r) / d
-    }
+    window.refine_line(a[k - 1], a[k], a[k + 1])
 }
 
 pub fn harmonics(freq: &[f64], amp: &[f64], f0: f64, n: usize, tol: f64, df: f64) -> Vec<Harmonic> {
@@ -255,9 +256,19 @@ pub fn psd_analysis_with_overlap(sig: &Signal, nperseg: usize, window: Window, o
 /// hier wird die Leistung je Band aus der PSD integriert und als RMS und Anteil
 /// angegeben. Bandgrenzen frei wählbar.
 pub fn band_power(sig: &Signal, edges: &[f64]) -> AnalysisOutput {
-    let p = spectral::welch(&sig.values, sig.fs, 4096, Window::Hann);
-    let df = if p.freq.len() > 1 { p.freq[1] - p.freq[0] } else { 1.0 };
-    let total: f64 = p.psd.iter().skip(1).sum::<f64>() * df;
+    let nyquist = sig.fs / 2.0;
+    let mut e: Vec<f64> = edges.iter().copied().filter(|f| *f > 0.0 && *f < nyquist).collect();
+    e.sort_by(f64::total_cmp);
+    e.insert(0, 0.0);
+    e.push(nyquist);
+    e.dedup();
+    // Mindestens acht Linien im schmalsten Band, damit das Hann-Fenster (Hauptkeule
+    // vier Linien) kaum Leistung in die Nachbarbänder verschmiert.
+    let narrowest = e.windows(2).map(|w| w[1] - w[0]).fold(f64::INFINITY, f64::min);
+    let wanted = (8.0 * sig.fs / narrowest).ceil().clamp(4096.0, sig.values.len().max(4096) as f64) as usize;
+    let p = spectral::welch(&sig.values, sig.fs, wanted.next_power_of_two(), Window::Hann);
+    let df = if p.freq.len() > 1 { p.freq[1] - p.freq[0] } else { f64::INFINITY };
+    let total = spectral::band_mean_square(&p, 0.0, nyquist);
     let mut out = AnalysisOutput::new(
         tr!("Frequenzbereich", "Frequency domain"),
         tr!("Leistung in Frequenzbändern", "Power by frequency band"),
@@ -267,29 +278,34 @@ pub fn band_power(sig: &Signal, edges: &[f64]) -> AnalysisOutput {
         tr!("Frequenzbänder", "Frequency bands"),
         &["Band", "RMS", tr!("Leistungsanteil [%]", "Power share [%]")],
     );
-    let nyquist = sig.fs / 2.0;
-    let mut e: Vec<f64> = edges.iter().copied().filter(|f| *f > 0.0 && *f < nyquist).collect();
-    e.sort_by(f64::total_cmp);
-    e.insert(0, 0.0);
-    e.push(nyquist);
-    e.dedup();
     let mut labels = Vec::new();
     let mut shares = Vec::new();
     for w in e.windows(2) {
-        let pw: f64 = p
-            .freq
-            .iter()
-            .zip(&p.psd)
-            .filter(|(f, _)| **f > 0.0 && **f >= w[0] && (**f < w[1] || w[1] == nyquist))
-            .map(|(_, v)| v * df)
-            .sum();
         let label = format!("{}–{} Hz", fmt_num(w[0]), fmt_num(w[1]));
+        // Unter zwei Linien Breite sagt die PSD nichts über das Band aus.
+        if w[1] - w[0] < 2.0 * df {
+            let unknown = || Value::from(tr!("nicht bestimmbar", "not determinable"));
+            t.push(vec![Value::Text(label.clone()), unknown(), unknown()]);
+            out.summary.push(tr_fmt!(
+                "Band {label}: Messdauer zu kurz für dieses Band (Frequenzauflösung {} Hz).",
+                "Band {label}: the recording is too short for this band (frequency resolution {} Hz).",
+                fmt_num(df)
+            ));
+            labels.push(label);
+            shares.push(f64::NAN);
+            continue;
+        }
+        let pw = spectral::band_mean_square(&p, w[0], w[1]);
         let share = if total > 0.0 { 100.0 * pw / total } else { 0.0 };
         t.push(vec![Value::Text(label.clone()), pw.sqrt().into(), share.into()]);
         labels.push(label);
         shares.push(share);
     }
-    out.tables.push(t);
+    out.tables.push(t.with_note(tr_fmt!(
+        "Welch-PSD mit Hann-Fenster, Frequenzauflösung {} Hz; Linien an den Bandgrenzen zählen anteilig.",
+        "Welch PSD with a Hann window, frequency resolution {} Hz; bins at band edges count proportionally.",
+        fmt_num(df)
+    )));
     let x: Vec<f64> = (0..shares.len()).map(|i| i as f64).collect();
     out.plots.push(PlotSpec::xy(
         tr_fmt!("Leistungsanteile – {} ({})", "Power shares – {} ({})", sig.name, labels.join(" | ")),

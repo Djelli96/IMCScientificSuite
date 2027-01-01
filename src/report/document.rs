@@ -4,7 +4,8 @@
 
 use anyhow::Result;
 
-use super::model::{AnalysisOutput, PlotSpec, Table, Value};
+use super::model::{AnalysisOutput, PlotSpec, Table};
+use super::pdf::font::text_width;
 use super::plots;
 
 #[derive(Clone, Debug, Default)]
@@ -151,6 +152,71 @@ pub fn truncate_table(t: &Table, max: usize) -> Table {
     c
 }
 
+/// Zerlegt breite Tabellen in Blöcke mit höchstens `max` Spalten; die erste Spalte
+/// (Bezeichnung) steht in jedem Block.
+pub fn split_columns(t: &Table, max: usize) -> Vec<Table> {
+    let n = t.headers.len();
+    if n <= max || max < 2 {
+        return vec![t.clone()];
+    }
+    (1..n)
+        .step_by(max - 1)
+        .map(|start| {
+            let end = (start + max - 1).min(n);
+            let columns: Vec<usize> = std::iter::once(0).chain(start..end).collect();
+            Table {
+                title: if end == start + 1 {
+                    tr_fmt!("{} (Spalte {end})", "{} (column {end})", t.title)
+                } else {
+                    tr_fmt!("{} (Spalten {}–{})", "{} (columns {}–{})", t.title, start + 1, end)
+                },
+                headers: columns.iter().map(|&i| t.headers[i].clone()).collect(),
+                rows: t
+                    .rows
+                    .iter()
+                    .map(|row| columns.iter().map(|&i| row.get(i).cloned().unwrap_or_else(|| "".into())).collect())
+                    .collect(),
+                note: if end == n { t.note.clone() } else { None },
+            }
+        })
+        .collect()
+}
+
+/// Spaltenbreiten nach Inhalt (Punkt, einschließlich `pad` je Seite). Passt die
+/// natürliche Breite nicht in `avail`, werden nur breite Textspalten schmaler.
+pub(crate) fn column_widths(headers: &[String], rows: &[Vec<String>], size: f64, pad: f64, avail: f64) -> Vec<f64> {
+    let ncol = headers.len().max(1);
+    let mut natural = vec![20.0f64; ncol];
+    // Mindestbreite: längstes Einzelwort, damit Wörter möglichst nicht getrennt werden
+    let mut min_word = vec![2.0 * pad; ncol];
+    let cells = headers.iter().enumerate().map(|(c, h)| (c, h, true));
+    let cells = cells.chain(rows.iter().take(300).flat_map(|r| r.iter().take(ncol).enumerate().map(|(c, s)| (c, s, false))));
+    for (c, text, bold) in cells {
+        for line in text.split('\n') {
+            natural[c] = natural[c].max(text_width(line, size, bold) + 2.0 * pad);
+            let word = line.split(' ').map(|w| text_width(w, size, bold)).fold(0.0, f64::max);
+            min_word[c] = min_word[c].max(word + 2.0 * pad);
+        }
+    }
+    if natural.iter().sum::<f64>() <= avail {
+        return natural;
+    }
+    let fair = avail / ncol as f64;
+    let mut w: Vec<f64> = natural.iter().zip(&min_word).map(|(n, m)| n.min(fair.max(*m).min(1.8 * fair))).collect();
+    let used: f64 = w.iter().sum();
+    if used > avail {
+        w.iter_mut().for_each(|x| *x *= avail / used);
+    }
+    let rest = avail - w.iter().sum::<f64>();
+    let want: f64 = natural.iter().zip(&w).map(|(n, a)| n - a).sum();
+    if want > 0.0 {
+        for (wi, n) in w.iter_mut().zip(&natural) {
+            *wi += rest * (n - *wi) / want;
+        }
+    }
+    w
+}
+
 /// Rendert alle Diagramme (parallel) und erzeugt die Blockfolge.
 pub fn compose(data: &ReportData) -> Result<Composed> {
     let (w, h) = data.options.image_size;
@@ -239,9 +305,9 @@ pub fn compose(data: &ReportData) -> Result<Composed> {
     })
 }
 
-/// Tabellenzelle als Text.
-pub fn cell(v: &Value) -> String {
-    v.display()
+/// Zeilen eines Textes ohne Wagenrücklauf (CRLF, CR und LF gelten als Umbruch).
+pub(crate) fn text_lines(s: &str) -> Vec<String> {
+    s.replace("\r\n", "\n").split(['\n', '\r']).map(str::to_string).collect()
 }
 
 /// XML-Sonderzeichen maskieren (DOCX/PPTX) und unzulässige Steuerzeichen entfernen.

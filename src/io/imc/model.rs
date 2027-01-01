@@ -10,13 +10,13 @@
 //! | CB  | Gruppenindex, Name (Länge+Text), Kommentar (Länge+Text) |
 //! | CG  | Anzahl Komponenten, Feldtyp (1 real, 2 x-monoton, 3 XY, 4..6 komplex), Dimension |
 //! | CD  | dx, kalibriert, Einheit (Länge+Text) \[v2: Reduktion, MultiEvents, SortBuffer, x0, Pretrigger\] |
-//! | NT  | Tag, Monat, Jahr, Stunde, Minute, Sekunde (Gleitkomma) |
+//! | NT  | Tag, Monat, Jahr, Stunde, Minute, Sekunde (Gleitkomma) \[v2: Zeitzone in Minuten, Zeitmodus\] |
 //! | CC  | Komponentenindex (1 = Y, 2 = X bei XY), analog(1)/digital(2) |
 //! | CP  | Puffer-Ref, Bytes, Zahlenformat, signifikante Bits, Maske, Offset, Folgewerte, Abstand-Bytes |
 //! | Cb  | Anzahl Puffer, Bytes Userinfo, je Puffer: Ref, CS-Index, Offset im CS, Größe, Offset 1. Wert, gefüllte Bytes, (res.), x0, AddTime, Userinfo |
 //! | CR  | Transformation, Faktor, Offset, kalibriert, Einheit (Länge+Text) |
 //! | CN  | Gruppenindex, (res.), IndexBit, Name (Länge+Text), Kommentar (Länge+Text) |
-//! | CS  | Index, danach Binärdaten |
+//! | CS  | Index, danach Binärdaten \[v2: Index, Kompression (0 = keine, 1 = ZLIB), Länge, Binärdaten\] |
 
 #[derive(Clone, Debug, Default)]
 pub struct ImcFile {
@@ -32,13 +32,54 @@ pub struct ImcFile {
     pub groups: Vec<ChannelGroup>,
     pub sample_blocks: Vec<SampleBlock>,
     pub warnings: Vec<String>,
+    /// Zero-based position of the current CF section. Concatenated recordings
+    /// reuse buffer references, CS indices and group numbers independently.
+    pub section: usize,
+    /// Group numbers of a later section, remapped where an earlier one used them.
+    pub group_ids: std::collections::BTreeMap<i64, i64>,
+    /// Decompressed CS payloads, see [`SampleBlock::inflated`].
+    pub inflated: Vec<Vec<u8>>,
+    /// Sample bytes decoded so far, bounded by [`ImcFile::charge_decoded`].
+    pub decoded_bytes: std::cell::Cell<usize>,
     /// Übersicht aller Keys: (Name, Version, Offset, Länge)
     pub key_list: Vec<(String, u32, usize, usize)>,
+}
+
+impl ImcFile {
+    /// Sample bytes of a CS block, decompressed if necessary.
+    pub fn block_data<'a>(&'a self, buf: &'a [u8], block: &SampleBlock) -> Option<&'a [u8]> {
+        match block.inflated {
+            Some(index) => self.inflated.get(index).map(Vec::as_slice),
+            None => buf.get(block.data_offset..)?.get(..block.data_len),
+        }
+    }
+
+    /// Reject descriptors that multiply a small file into huge arrays. Shared X
+    /// components and the up to 16 channels of a digital word stay well below.
+    pub fn charge_decoded(&self, buf_len: usize, bytes: usize) -> anyhow::Result<()> {
+        const REUSE: usize = 32;
+        const ALLOWANCE: usize = 16 << 20;
+        let stored = self.inflated.iter().fold(buf_len, |sum, block| sum.saturating_add(block.len()));
+        let total = self.decoded_bytes.get().saturating_add(bytes);
+        anyhow::ensure!(
+            total <= stored.saturating_mul(REUSE).saturating_add(ALLOWANCE),
+            tr!(
+                "Pufferbeschreibungen verweisen zu oft auf dieselben Messdaten",
+                "Buffer descriptors refer to the same sample bytes too often"
+            )
+        );
+        self.decoded_bytes.set(total);
+        Ok(())
+    }
 }
 
 /// Ein Kanal (ab `CG` bis zum nächsten `CG`).
 #[derive(Clone, Debug, Default)]
 pub struct ChannelGroup {
+    /// CF section this field belongs to.
+    pub section: usize,
+    /// Numeric events (`Cv`): samples of separate events with their own time bases.
+    pub has_events: bool,
     pub cg: Option<CgInfo>,
     pub cd: Option<CdInfo>,
     pub trigger: Option<TriggerTime>,
@@ -79,6 +120,8 @@ pub struct TriggerTime {
     pub hour: i64,
     pub minute: i64,
     pub second: f64,
+    /// Minutes ahead of UTC (NT version 2); version 1 does not record a zone.
+    pub utc_offset_minutes: Option<i64>,
 }
 
 impl std::fmt::Display for TriggerTime {
@@ -87,7 +130,12 @@ impl std::fmt::Display for TriggerTime {
             f,
             "{:04}-{:02}-{:02} {:02}:{:02}:{:06.3}",
             self.year, self.month, self.day, self.hour, self.minute, self.second
-        )
+        )?;
+        if let Some(offset) = self.utc_offset_minutes {
+            let sign = if offset < 0 { '-' } else { '+' };
+            write!(f, " {sign}{:02}:{:02}", offset.abs() / 60, offset.abs() % 60)?;
+        }
+        Ok(())
     }
 }
 
@@ -129,6 +177,10 @@ pub struct CpInfo {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BufferInfo {
+    /// CF section whose references and CS indices apply.
+    pub section: usize,
+    /// File position of the Cb key; samples of a recording follow its descriptors.
+    pub key_offset: usize,
     pub buffer_ref: i64,
     /// Index des CS-Keys, in dem die Daten liegen
     pub sample_key_index: i64,
@@ -155,10 +207,16 @@ pub struct CrInfo {
 /// Ein CS-Key: Index und Lage der Binärdaten in der Datei.
 #[derive(Clone, Copy, Debug)]
 pub struct SampleBlock {
+    pub section: usize,
     pub index: i64,
     /// Absoluter Offset des ersten Datenbytes
     pub data_offset: usize,
     pub data_len: usize,
+    /// Byte order declared by the CF key of the same section.
+    pub little_endian: bool,
+    pub compressed: bool,
+    /// Index into [`ImcFile::inflated`] for a compressed block.
+    pub inflated: Option<usize>,
 }
 
 /// Zahlenformate aus dem CP-Key.

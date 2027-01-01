@@ -101,8 +101,9 @@ pub fn spectrogram(x: &[f64], fs: f64, nperseg: usize, noverlap: usize) -> TimeF
     }
 }
 
-/// Kurzzeit-Fourier-Transformation (Betrag, Skalierung „spectrum“ = Amplitude),
-/// mit Null-Auffüllung an den Rändern wie `scipy.signal.stft(boundary="zeros")`.
+/// Kurzzeit-Fourier-Transformation (Betrag) mit Null-Auffüllung an den Rändern wie
+/// `scipy.signal.stft(boundary="zeros")`. Einseitig skaliert: Eine Sinusschwingung mit
+/// Scheitelwert A ergibt A (SciPy liefert A/2); DC und Nyquist werden nicht verdoppelt.
 pub fn stft(x: &[f64], fs: f64, nperseg: usize, noverlap: usize) -> TimeFreq {
     if x.is_empty() {
         return TimeFreq::default();
@@ -127,7 +128,8 @@ pub fn stft(x: &[f64], fs: f64, nperseg: usize, noverlap: usize) -> TimeFreq {
     while start + nperseg <= padded.len() {
         let xs: Vec<f64> = padded[start..start + nperseg].iter().zip(&w).map(|(v, wi)| v * wi).collect();
         let spec: Vec<C64> = rfft(&xs);
-        cols.push(spec.iter().map(|c| c.norm() / wsum).collect::<Vec<f64>>());
+        let one_sided = |k: usize| if k == 0 || 2 * k == nperseg { 1.0 } else { 2.0 };
+        cols.push(spec.iter().enumerate().map(|(k, c)| one_sided(k) * c.norm() / wsum).collect::<Vec<f64>>());
         time.push(start as f64 / fs);
         start += step;
     }
@@ -140,6 +142,24 @@ pub fn stft(x: &[f64], fs: f64, nperseg: usize, noverlap: usize) -> TimeFreq {
 
 fn transpose(cols: &[Vec<f64>], nfreq: usize) -> Vec<Vec<f64>> {
     (0..nfreq).map(|f| cols.iter().map(|c| c[f]).collect()).collect()
+}
+
+/// Mittlere Leistung (Einheit²) im Band `[f1, f2]` ohne DC-Linie. Jede Linie steht für
+/// das Intervall ± df/2 (an Nyquist halb so breit) und zählt anteilig zur Überdeckung.
+pub(crate) fn band_mean_square(psd: &Psd, f1: f64, f2: f64) -> f64 {
+    let n = psd.freq.len();
+    if n < 2 {
+        return 0.0;
+    }
+    let df = psd.freq[1] - psd.freq[0];
+    let has_nyquist_bin = psd.nperseg == 2 * (n - 1);
+    let mut power = 0.0;
+    for (k, (&f, &p)) in psd.freq.iter().zip(&psd.psd).enumerate().skip(1) {
+        let lo = f - 0.5 * df;
+        let hi = if has_nyquist_bin && k == n - 1 { f } else { f + 0.5 * df };
+        power += p * df * (hi.min(f2) - lo.max(f1)).max(0.0) / (hi - lo);
+    }
+    power
 }
 
 /// Terz- bzw. Oktavbandspektrum (Basis 10, nach IEC 61260) aus einer PSD.
@@ -157,16 +177,16 @@ pub fn fractional_octave_bands(psd: &Psd, fraction: usize, fmin: f64, fmax: f64)
     let df = if psd.freq.len() > 1 { psd.freq[1] - psd.freq[0] } else { return Ok(vec![]) };
     let mut out = Vec::new();
     // Bandindizes x mit fm = 1000 * G^(x/b)
-    let x_min = (b * (fmin / 1000.0).ln() / g.ln()).ceil() as i32;
-    let x_max = (b * (fmax / 1000.0).ln() / g.ln()).floor() as i32;
+    // (Toleranz: eine Grenze genau auf einer Mittenfrequenz darf nicht an Rundung scheitern)
+    let x_min = (b * (fmin / 1000.0).ln() / g.ln() - 1e-9).ceil() as i32;
+    let x_max = (b * (fmax / 1000.0).ln() / g.ln() + 1e-9).floor() as i32;
     for xi in x_min..=x_max {
         let fm = 1000.0 * g.powf(xi as f64 / b);
         let (f1, f2) = (fm * g.powf(-0.5 / b), fm * g.powf(0.5 / b));
         if f2 - f1 < df {
             continue; // Auflösung zu grob für dieses Band
         }
-        let power: f64 = psd.freq.iter().zip(&psd.psd).filter(|(f, _)| **f >= f1 && **f < f2).map(|(_, p)| p * df).sum();
-        out.push((fm, power.sqrt()));
+        out.push((fm, band_mean_square(psd, f1, f2).sqrt()));
     }
     Ok(out)
 }

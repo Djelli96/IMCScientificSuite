@@ -10,11 +10,14 @@
 mod acceptance;
 mod app;
 mod curve;
+mod lod;
+mod number;
 mod plot_view;
 mod preview;
 mod results;
 mod selective_import;
 mod showcase;
+mod source;
 mod state;
 #[cfg(windows)]
 mod studio;

@@ -10,7 +10,38 @@ use super::state::{AppState, LogLevel};
 use crate::report::{Table, Value, document::section_title};
 
 pub fn show(ui: &mut egui::Ui, state: &mut AppState, textures: &mut Textures) {
+    if let Some(error) = &state.analysis_error {
+        egui::Frame::group(ui.style())
+            .stroke(egui::Stroke::new(1.0, ui.visuals().error_fg_color))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.colored_label(ui.visuals().error_fg_color, tr!("Auswertung fehlgeschlagen", "Analysis failed"));
+                ui.label(error);
+                if !state.results.is_empty() {
+                    ui.weak(tr!(
+                        "Darunter steht weiterhin das vorherige Ergebnis.",
+                        "The previous result is still shown below."
+                    ));
+                }
+            });
+    }
+    if state.last_analysis_job.is_some() {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(if state.results.is_empty() {
+                tr!("Auswertung läuft …", "Analysis running …")
+            } else {
+                tr!(
+                    "Auswertung läuft … Bis dahin bleibt das vorherige Ergebnis sichtbar.",
+                    "Analysis running … The previous result stays visible until it finishes."
+                )
+            });
+        });
+    }
     if state.results.is_empty() {
+        if state.analysis_error.is_some() || state.last_analysis_job.is_some() {
+            return;
+        }
         ui.add_space(20.0);
         ui.weak(tr!(
             "Noch keine Ergebnisse. Kanal links wählen, Parameter einstellen und auf „Berechnen“ klicken.",
@@ -18,7 +49,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, textures: &mut Textures) {
         ));
         return;
     }
-    let generation = state.result_generation;
+    let generation = state.results_id;
     let mut add: Vec<usize> = Vec::new();
     let mut add_all = false;
     if state.results.len() > 1
@@ -32,8 +63,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, textures: &mut Textures) {
     {
         add_all = true;
     }
-    for (k, r) in state.results.iter().enumerate() {
-        let in_report = state.report.iter().any(|x| Arc::ptr_eq(x, r));
+    for (k, item) in state.results.iter().enumerate() {
+        let r = &item.output;
+        let in_report = state.report.iter().any(|x| Arc::ptr_eq(&x.output, r));
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -46,7 +78,8 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, textures: &mut Textures) {
                     }
                 });
             });
-            ui.label(RichText::new(&r.section).weak());
+            ui.label(RichText::new(format!("{} · {}", r.section, item.source.file_name())).weak())
+                .on_hover_text(item.source.path().display().to_string());
             for s in &r.summary {
                 ui.label(format!("• {s}"));
             }
@@ -70,13 +103,17 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, textures: &mut Textures) {
     }
     if add_all {
         add = (0..state.results.len())
-            .filter(|k| !state.report.iter().any(|x| Arc::ptr_eq(x, &state.results[*k])))
+            .filter(|k| !state.report.iter().any(|x| Arc::ptr_eq(&x.output, &state.results[*k].output)))
             .collect();
     }
     for k in add {
         let r = state.results[k].clone();
-        state.log(LogLevel::Info, tr_fmt!("In Bericht übernommen: {}", "Added to report: {}", section_title(&r)));
+        state.log(
+            LogLevel::Info,
+            tr_fmt!("In Bericht übernommen: {}", "Added to report: {}", section_title(&r.output)),
+        );
         state.report.push(r);
+        state.report_changed();
     }
 }
 

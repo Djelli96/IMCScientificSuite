@@ -8,23 +8,38 @@ use plotters::coord::Shift;
 use plotters::prelude::*;
 use plotters::style::text_anchor::{HPos, Pos, VPos};
 
-use super::model::{BoxStats, PlotSpec, Series, SeriesStyle, fmt_num};
+use super::model::{BoxStats, PlotSpec, Series, SeriesStyle, fmt_num, localize, plain_num};
 
 pub const WIDTH: u32 = 1200;
 pub const HEIGHT: u32 = 680;
 
 const FONT: &str = "sans-serif";
 
+/// Kategoriale Farben ohne Rot: Rot ist den Grenzwertlinien vorbehalten. Nachbarn
+/// bleiben auch bei Farbfehlsichtigkeit unterscheidbar.
 const PALETTE: [RGBColor; 8] = [
     RGBColor(0, 83, 166),
-    RGBColor(211, 37, 48),
+    RGBColor(224, 123, 0),
     RGBColor(0, 128, 88),
-    RGBColor(214, 39, 40),
-    RGBColor(148, 103, 189),
-    RGBColor(140, 86, 75),
-    RGBColor(227, 119, 194),
-    RGBColor(127, 127, 127),
+    RGBColor(214, 93, 177),
+    RGBColor(122, 79, 192),
+    RGBColor(125, 143, 0),
+    RGBColor(23, 162, 184),
+    RGBColor(138, 75, 0),
 ];
+/// Grenzwertlinien
+const LIMIT: RGBColor = RGBColor(200, 30, 30);
+const INK: RGBColor = RGBColor(60, 60, 60);
+
+/// Farbe der k-ten von n Datenreihen. Mehr als acht (Wasserfall) bilden eine
+/// geordnete Farbreihe, statt Farben zu wiederholen.
+fn series_color(k: usize, n: usize) -> RGBColor {
+    if n <= PALETTE.len() {
+        PALETTE[k]
+    } else {
+        lerp_color(&VIRIDIS, 0.85 * k as f64 / (n - 1) as f64)
+    }
+}
 
 type Area<'a> = DrawingArea<BitMapBackend<'a>, Shift>;
 
@@ -154,8 +169,322 @@ fn log_ticks(lo: f64, hi: f64) -> Vec<f64> {
     if v.len() < 2 { nice_ticks(lo, hi, 6) } else { v }
 }
 
-fn tick_label(v: f64, log: bool) -> String {
-    if log { fmt_num(10f64.powf(v)) } else { fmt_num(v) }
+/// Beschriftung der Teilstriche einer Achse. Liegt der Bereich weit vom Nullpunkt
+/// entfernt, steht der gemeinsame Anteil einmal in der Achsenbezeichnung.
+struct Ticks {
+    at: Vec<f64>,
+    text: Vec<String>,
+    /// mit Vorzeichen, z. B. „+ 1700000000“
+    offset: Option<String>,
+}
+
+impl Ticks {
+    fn new(at: &[f64], log: bool, max_chars: usize) -> Self {
+        let values: Vec<f64> = at.iter().map(|v| if log { 10f64.powf(*v) } else { *v }).collect();
+        let (text, offset) = tick_texts(&values, log, max_chars);
+        Self {
+            at: at.to_vec(),
+            text: text.into_iter().map(localize).collect(),
+            offset: offset.map(localize),
+        }
+    }
+
+    fn label(&self, v: f64) -> String {
+        let nearest = (0..self.at.len()).min_by(|&a, &b| (self.at[a] - v).abs().total_cmp(&(self.at[b] - v).abs()));
+        nearest.map(|i| self.text[i].clone()).unwrap_or_default()
+    }
+
+    fn axis_label(&self, label: &str) -> String {
+        match &self.offset {
+            Some(offset) => tr_fmt!("{label}   (Skala {offset})", "{label}   (scale {offset})"),
+            None => label.to_string(),
+        }
+    }
+}
+
+/// Texte mit Dezimalpunkt und ggf. abgezogener Versatz.
+fn tick_texts(values: &[f64], log: bool, max_chars: usize) -> (Vec<String>, Option<String>) {
+    let step = values
+        .windows(2)
+        .map(|w| (w[1] - w[0]).abs())
+        .filter(|d| *d > 0.0)
+        .fold(f64::INFINITY, f64::min);
+    let short: Vec<String> = values
+        .iter()
+        .map(|&v| {
+            if log && v >= 1e6 {
+                format!("{:e}", plain_num(v).parse::<f64>().unwrap_or(v))
+            } else {
+                plain_num(v)
+            }
+        })
+        .collect();
+    let exact = |texts: &[String], shift: f64| {
+        texts
+            .iter()
+            .zip(values)
+            .all(|(t, v)| t.parse::<f64>().is_ok_and(|t| (t + shift - v).abs() <= step * 0.02))
+    };
+    if !step.is_finite() || exact(&short, 0.0) {
+        return (short, None);
+    }
+    // So viele Nachkommastellen, wie der Teilstrichabstand verlangt
+    let fixed = |shift: f64| {
+        (0..=12).find_map(|d: usize| {
+            let texts: Vec<String> = values
+                .iter()
+                .map(|v| format!("{:.d$}", v - shift))
+                .map(|t| {
+                    if t.trim_start_matches('-').chars().all(|c| "0.".contains(c)) {
+                        "0".into()
+                    } else {
+                        t
+                    }
+                })
+                .collect();
+            exact(&texts, shift).then_some(texts)
+        })
+    };
+    if let Some(texts) = fixed(0.0).filter(|texts| texts.iter().all(|t| t.chars().count() <= max_chars)) {
+        return (texts, None);
+    }
+    let (lo, hi) = (values[0], values[values.len() - 1]);
+    let unit = 10f64.powf((hi - lo).abs().log10().ceil());
+    let shift = (lo.min(hi) / unit).floor() * unit;
+    let texts = fixed(shift).unwrap_or_else(|| values.iter().map(|v| plain_num(v - shift)).collect());
+    (texts, Some(format!("{} {}", if shift < 0.0 { '-' } else { '+' }, shift.abs())))
+}
+
+/// Textbreite in Pixeln.
+fn text_width(s: &str, size: u32) -> u32 {
+    (FONT, size)
+        .into_font()
+        .box_size(s)
+        .map(|b| b.0)
+        .unwrap_or_else(|_| (s.chars().count() as f64 * size as f64 * 0.55) as u32)
+}
+
+/// Kürzt in der Mitte: Anfang und Ende langer Kanalnamen unterscheiden die Kanäle.
+fn shorten(s: &str, max_w: u32, size: u32) -> String {
+    if text_width(s, size) <= max_w {
+        return s.to_string();
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let cut = |keep: usize| -> String {
+        let head = keep / 2;
+        chars[..head].iter().chain(&['…']).chain(&chars[chars.len() - (keep - head)..]).collect()
+    };
+    let (mut lo, mut hi) = (0, chars.len().saturating_sub(1).min(400));
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if text_width(&cut(mid), size) <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    cut(lo)
+}
+
+/// Kürzt mehrere Namen; gleich gewordene Namen erhalten ihre Nummer vorangestellt.
+fn shorten_all(names: &[String], max_w: u32, size: u32) -> Vec<String> {
+    let short: Vec<String> = names.iter().map(|n| shorten(n, max_w, size)).collect();
+    (0..names.len())
+        .map(|i| {
+            if (0..names.len()).any(|j| names[j] != names[i] && short[j] == short[i]) {
+                shorten(&format!("{}: {}", i + 1, names[i]), max_w, size)
+            } else {
+                short[i].clone()
+            }
+        })
+        .collect()
+}
+
+/// Umbruch auf höchstens `max_lines` Zeilen, bevorzugt an Leer- und Trennzeichen
+/// in Kanalnamen; der Rest wird gekürzt. `bool`: alles passte ungekürzt.
+fn wrap_label(s: &str, max_w: u32, size: u32, max_lines: usize) -> (Vec<String>, bool) {
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+    let mut rest = s.split_inclusive([' ', '_', '.', '/', '-', '–', '\n']);
+    while let Some(part) = rest.next() {
+        let candidate = format!("{line}{part}");
+        if text_width(candidate.trim_end(), size) <= max_w {
+            line = candidate;
+            continue;
+        }
+        if lines.len() + 1 == max_lines {
+            let tail: String = std::iter::once(candidate.as_str()).chain(rest).collect();
+            lines.push(shorten(tail.trim(), max_w, size));
+            return (lines, false);
+        }
+        if !line.trim().is_empty() {
+            lines.push(line.trim().to_string());
+        }
+        if text_width(part.trim_end(), size) > max_w {
+            // Ein einzelnes zu langes Wort: mit dem ganzen Rest kürzen, nichts weglassen
+            let tail: String = std::iter::once(part).chain(rest).collect();
+            lines.push(shorten(tail.trim(), max_w, size));
+            return (lines, false);
+        }
+        line = part.to_string();
+    }
+    if !line.trim().is_empty() || lines.is_empty() {
+        lines.push(line.trim().to_string());
+    }
+    (lines, true)
+}
+
+/// Schriftgröße passend zur Bildbreite (Berichtsbild: 1200 Pixel).
+fn scaled(size: u32, w: u32) -> u32 {
+    (size * w / WIDTH).clamp(size * 3 / 5, size)
+}
+
+enum Symbol {
+    Line,
+    Dot,
+    Bar,
+    Marker,
+}
+
+struct LegendEntry {
+    name: String,
+    color: RGBColor,
+    symbol: Symbol,
+}
+
+/// Zeichnet Titel und Legende über das Diagramm und liefert die Restfläche.
+/// Die Legende liegt damit nie auf den Daten.
+fn header<'a>(root: &Area<'a>, title: &str, legend: &[LegendEntry]) -> Result<Area<'a>> {
+    let (w, h) = root.dim_in_pixel();
+    let size = scaled(27, w);
+    let (title_lines, _) = wrap_label(title, w.saturating_sub(36), size, 2);
+    let mut y = 14;
+    for line in &title_lines {
+        root.draw(&Text::new(
+            line.clone(),
+            (w as i32 / 2, y),
+            (FONT, size).into_font().color(&BLACK).pos(Pos::new(HPos::Center, VPos::Top)),
+        ))
+        .map_err(e)?;
+        y += size as i32 * 6 / 5;
+    }
+    if !legend.is_empty() {
+        let size = scaled(18, w);
+        let (row_h, left, gap) = (size as i32 * 4 / 3, 24, 22);
+        let max_rows = (h as i32 / 5 / row_h).max(1);
+        let names: Vec<String> = legend.iter().map(|l| l.name.clone()).collect();
+        let names = shorten_all(&names, w / 2 - 75, size);
+        let widths: Vec<i32> = names.iter().map(|n| 30 + text_width(n, size) as i32 + gap).collect();
+        y += 4;
+        let (mut x, mut row) = (left, 1);
+        for (k, (entry, name)) in legend.iter().zip(&names).enumerate() {
+            if x > left && x + widths[k] > w as i32 - 18 {
+                x = left;
+                y += row_h;
+                row += 1;
+            }
+            let more = tr_fmt!("… {} weitere", "… {} more", legend.len() - k);
+            // In der letzten Zeile Platz für den Hinweis auf nicht gezeigte Einträge lassen
+            let reserve = if k + 1 < legend.len() { text_width(&more, size) as i32 + gap } else { 0 };
+            let fits_rest: i32 = widths[k..].iter().sum();
+            let full = row == max_rows && x + fits_rest > w as i32 - 18 && x + widths[k] + reserve > w as i32 - 18;
+            let style = (FONT, size).into_font().color(&INK).pos(Pos::new(HPos::Left, VPos::Center));
+            let cy = y + row_h / 2;
+            if full {
+                root.draw(&Text::new(more, (x, cy), style)).map_err(e)?;
+                break;
+            }
+            let c = entry.color;
+            match entry.symbol {
+                Symbol::Line => root.draw(&Rectangle::new([(x, cy - 1), (x + 22, cy + 1)], c.filled())),
+                Symbol::Dot => root.draw(&Circle::new((x + 11, cy), 4, c.filled())),
+                Symbol::Bar => root.draw(&Rectangle::new([(x + 2, cy - 5), (x + 20, cy + 5)], c.filled())),
+                Symbol::Marker => root.draw(&Rectangle::new([(x + 10, cy - 7), (x + 12, cy + 7)], c.filled())),
+            }
+            .map_err(e)?;
+            root.draw(&Text::new(name.clone(), (x + 30, cy), style)).map_err(e)?;
+            x += widths[k];
+        }
+        y += row_h;
+    }
+    Ok(root.split_vertically((y - 8).max(0)).1)
+}
+
+/// Kanalnamen unter einer kategorialen x-Achse: umbrochen, sonst senkrecht.
+struct CategoryLabels {
+    lines: Vec<Vec<String>>,
+    vertical: bool,
+    size: u32,
+    height: u32,
+}
+
+impl CategoryLabels {
+    fn new(names: &[String], plot_w: u32, h: u32, size: u32) -> Self {
+        let slot = (plot_w / names.len().max(1) as u32).saturating_sub(8).max(1);
+        let wrapped: Vec<_> = names.iter().map(|n| wrap_label(n, slot, size, 3)).collect();
+        if wrapped.iter().all(|w| w.1) {
+            let lines: Vec<Vec<String>> = wrapped.into_iter().map(|w| w.0).collect();
+            let rows = lines.iter().map(Vec::len).max().unwrap_or(1) as u32;
+            return Self {
+                lines,
+                vertical: false,
+                size,
+                height: 30 + rows * size * 5 / 4,
+            };
+        }
+        let size = size.min(slot + 6).max(8);
+        let short = shorten_all(names, h / 3, size);
+        let longest = short.iter().map(|n| text_width(n, size)).max().unwrap_or(0);
+        Self {
+            lines: short.into_iter().map(|n| vec![n]).collect(),
+            vertical: true,
+            size,
+            height: longest + 24,
+        }
+    }
+
+    /// `at` liefert die Pixelposition der k-ten Kategorie auf der Achse.
+    fn draw(&self, root: &Area, at: impl Fn(usize) -> (i32, i32)) -> Result<()> {
+        for (k, lines) in self.lines.iter().enumerate() {
+            let (x, y) = at(k);
+            let font = (FONT, self.size).into_font();
+            if self.vertical {
+                let style = font.transform(FontTransform::Rotate270).color(&INK).pos(Pos::new(HPos::Right, VPos::Center));
+                root.draw(&Text::new(lines[0].clone(), (x, y + 12), style)).map_err(e)?;
+                continue;
+            }
+            for (row, line) in lines.iter().enumerate() {
+                let style = font.clone().color(&INK).pos(Pos::new(HPos::Center, VPos::Top));
+                let dy = 12 + row as i32 * self.size as i32 * 5 / 4;
+                root.draw(&Text::new(line.clone(), (x, y + dy), style)).map_err(e)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Linienzug in Pixeln. plotters füllt breite Linienzüge als ein Polygon, dessen Ecken
+/// an Spitzen weit über die Daten hinausragen; daher wird jedes Teilstück einzeln
+/// gezeichnet und auf die Zeichenfläche begrenzt.
+fn draw_line(root: &Area, pixels: impl Iterator<Item = Option<(i32, i32)>>, color: RGBColor, x: (i32, i32), y: (i32, i32)) -> Result<()> {
+    let dot = |p: (i32, i32)| root.draw(&Circle::new(p, 2, color.filled())).map_err(e);
+    let mut last: Option<(i32, i32)> = None;
+    let mut drawn = false;
+    for p in pixels.chain(std::iter::once(None)) {
+        let p = p.map(|p| (p.0.min(x.1 - 1).max(x.0 + 1), p.1.min(y.1 - 1).max(y.0 + 1)));
+        match (last, p) {
+            (Some(a), Some(b)) if a != b => {
+                root.draw(&PathElement::new(vec![a, b], color.stroke_width(2))).map_err(e)?;
+                drawn = true;
+            }
+            // einzelner Messwert zwischen zwei Lücken
+            (Some(a), None) if !drawn => dot(a)?,
+            _ => {}
+        }
+        drawn &= p.is_some();
+        last = p;
+    }
+    Ok(())
 }
 
 fn finite_range(vals: impl Iterator<Item = f64>) -> Option<(f64, f64)> {
@@ -206,8 +535,21 @@ fn draw_xy(
         y0 = y0.min(0.0);
         y1 = y1.max(0.0);
     }
+    let bar_width = |pts: &[(f64, f64)]| {
+        let mut xs: Vec<f64> = pts.iter().map(|p| p.0).filter(|v| v.is_finite()).collect();
+        xs.sort_by(f64::total_cmp);
+        let gap = xs.windows(2).map(|w| w[1] - w[0]).filter(|d| *d > 0.0).fold(f64::INFINITY, f64::min);
+        0.8 * if gap.is_finite() { gap } else { ((x1 - x0) / 20.0).max(0.1) }
+    };
+    let bar_margin = series
+        .iter()
+        .zip(&data)
+        .filter(|(s, _)| s.style == SeriesStyle::Bars)
+        .map(|(_, pts)| bar_width(pts) * 0.6)
+        .fold(0.0, f64::max);
     let (x0, x1) = if has_bars {
-        pad(x0, x1, 0.03)
+        let (a, b) = pad(x0, x1, 0.03);
+        (a.min(x0 - bar_margin), b.max(x1 + bar_margin))
     } else if x1 > x0 {
         (x0, x1)
     } else {
@@ -216,22 +558,52 @@ fn draw_xy(
     let (y0, y1) = pad(y0, y1, 0.05);
     let xk = if log_x { log_ticks(x0, x1) } else { nice_ticks(x0, x1, 10) };
     let yk = if log_y { log_ticks(y0, y1) } else { nice_ticks(y0, y1, 8) };
+    let (xt, yt) = (Ticks::new(&xk, log_x, 9), Ticks::new(&yk, log_y, 9));
 
-    let mut chart = ChartBuilder::on(root)
-        .caption(title, (FONT, 27))
+    // Markierungen gruppieren: gleiche Beschriftung (z. B. BPFO 1×–3×) = gleiche Farbe, ein Legendeneintrag
+    let mut groups: Vec<&str> = Vec::new();
+    for (_, label) in vlines {
+        if !groups.contains(&label.as_str()) {
+            groups.push(label.as_str());
+        }
+    }
+    let named = groups.iter().filter(|g| !g.is_empty()).count();
+    // Reichen die Farben nicht (Ordnungen 1–10), steht der Name direkt über der Linie.
+    let direct = named > 0 && series.len() + groups.len() > PALETTE.len();
+    let group_color = |g: usize| if direct { RGBColor(120, 120, 120) } else { PALETTE[series.len() + g] };
+    let mut legend: Vec<LegendEntry> = Vec::new();
+    if series.len() > 1 || named > 0 {
+        legend.extend(series.iter().enumerate().map(|(k, s)| LegendEntry {
+            name: s.name.clone(),
+            color: series_color(k, series.len()),
+            symbol: match s.style {
+                SeriesStyle::Line => Symbol::Line,
+                SeriesStyle::Points | SeriesStyle::Stems => Symbol::Dot,
+                SeriesStyle::Bars => Symbol::Bar,
+            },
+        }));
+    }
+    if !direct {
+        legend.extend(groups.iter().enumerate().filter(|(_, g)| !g.is_empty()).map(|(k, g)| LegendEntry {
+            name: g.to_string(),
+            color: group_color(k),
+            symbol: Symbol::Marker,
+        }));
+    }
+    let body = header(root, title, &legend)?;
+    let mut chart = ChartBuilder::on(&body)
         .margin(18)
+        .margin_top(if direct { 30 } else { 18 })
         .x_label_area_size(62)
         .y_label_area_size(110)
         .build_cartesian_2d(axis(x0..x1, xk), axis(y0..y1, yk))
         .map_err(e)?;
-    let xf = move |v: &f64| tick_label(*v, log_x);
-    let yf = move |v: &f64| tick_label(*v, log_y);
     chart
         .configure_mesh()
-        .x_desc(x_label)
-        .y_desc(y_label)
-        .x_label_formatter(&xf)
-        .y_label_formatter(&yf)
+        .x_desc(xt.axis_label(x_label))
+        .y_desc(yt.axis_label(y_label))
+        .x_label_formatter(&|v| xt.label(*v))
+        .y_label_formatter(&|v| yt.label(*v))
         .label_style((FONT, 18))
         .axis_desc_style((FONT, 20))
         .bold_line_style(RGBColor(215, 220, 226))
@@ -240,35 +612,19 @@ fn draw_xy(
         .map_err(e)?;
 
     let base = if log_y { y0 } else { 0.0f64.clamp(y0, y1) };
-    // Markierungen (z. B. Lagerfrequenzen) erscheinen in der Legende statt als Text im Diagramm
-    let legend = series.len() > 1 || vlines.iter().any(|v| !v.1.is_empty());
+    let (left, bottom) = chart.backend_coord(&(x0, y0));
+    let (right, top) = chart.backend_coord(&(x1, y1));
     for (k, (s, pts)) in series.iter().zip(&data).enumerate() {
-        let color = PALETTE[k % PALETTE.len()];
-        let name = s.name.clone();
+        let color = series_color(k, series.len());
         let pts: Vec<(f64, f64)> = pts.clone();
         match s.style {
             SeriesStyle::Line => {
-                // an NaN-Lücken auftrennen
-                let mut segs: Vec<Vec<(f64, f64)>> = vec![vec![]];
-                for p in pts {
-                    if p.0.is_finite() && p.1.is_finite() {
-                        segs.last_mut().unwrap().push(p);
-                    } else if !segs.last().unwrap().is_empty() {
-                        segs.push(vec![]);
-                    }
-                }
-                let mut first = true;
-                for seg in segs.into_iter().filter(|s| !s.is_empty()) {
-                    let a = chart.draw_series(LineSeries::new(seg, color.stroke_width(2))).map_err(e)?;
-                    if first && legend {
-                        a.label(name.clone())
-                            .legend(move |(x, y)| PathElement::new(vec![(x, y), (x + 22, y)], color.stroke_width(3)));
-                    }
-                    first = false;
-                }
+                let pixels = pts.iter().map(|p| (p.0.is_finite() && p.1.is_finite()).then(|| chart.backend_coord(p)));
+                draw_line(root, pixels, color, (left, right), (top, bottom))?;
             }
             SeriesStyle::Points => {
-                if pts.len() == 1 && pts[0].0.is_finite() && pts[0].1.is_finite() {
+                // Einzelpunkte benennt die Legende; direkt nur, wenn sie nicht alle fassen kann
+                if (series.len() == 1 || series.len() > PALETTE.len()) && pts.len() == 1 && pts[0].0.is_finite() && pts[0].1.is_finite() {
                     let hp = if pts[0].0 > (x0 + x1) / 2.0 { HPos::Right } else { HPos::Left };
                     let vp = if pts[0].1 > (y0 + y1) / 2.0 { VPos::Top } else { VPos::Bottom };
                     chart
@@ -279,114 +635,91 @@ fn draw_xy(
                         )))
                         .map_err(e)?;
                 }
-                let a = chart
+                chart
                     .draw_series(
                         pts.into_iter()
                             .filter(|p| p.0.is_finite() && p.1.is_finite())
                             .map(|p| Circle::new(p, 4, color.filled())),
                     )
                     .map_err(e)?;
-                if legend {
-                    a.label(name).legend(move |(x, y)| Circle::new((x + 10, y), 4, color.filled()));
-                }
             }
             SeriesStyle::Bars => {
-                let mut xs: Vec<f64> = pts.iter().map(|p| p.0).filter(|v| v.is_finite()).collect();
-                xs.sort_by(|a, b| a.total_cmp(b));
-                let mut d: Vec<f64> = xs.windows(2).map(|w| w[1] - w[0]).filter(|v| *v > 0.0).collect();
-                d.sort_by(|a, b| a.total_cmp(b));
-                let w = d.first().copied().unwrap_or((x1 - x0) / 20.0) * 0.8;
-                let a = chart
+                let w = bar_width(&pts);
+                chart
                     .draw_series(
                         pts.into_iter()
                             .filter(|p| p.0.is_finite() && p.1.is_finite())
                             .map(|(x, y)| Rectangle::new([(x - w / 2.0, base), (x + w / 2.0, y)], color.mix(0.85).filled())),
                     )
                     .map_err(e)?;
-                if legend {
-                    a.label(name)
-                        .legend(move |(x, y)| Rectangle::new([(x, y - 5), (x + 16, y + 5)], color.filled()));
-                }
             }
             SeriesStyle::Stems => {
                 let ok: Vec<(f64, f64)> = pts.into_iter().filter(|p| p.0.is_finite() && p.1.is_finite()).collect();
                 chart
                     .draw_series(ok.iter().map(|(x, y)| PathElement::new(vec![(*x, base), (*x, *y)], color.stroke_width(2))))
                     .map_err(e)?;
-                let a = chart.draw_series(ok.iter().map(|p| Circle::new(*p, 4, color.filled()))).map_err(e)?;
-                if legend {
-                    a.label(name).legend(move |(x, y)| Circle::new((x + 10, y), 4, color.filled()));
-                }
+                chart.draw_series(ok.iter().map(|p| Circle::new(*p, 4, color.filled()))).map_err(e)?;
             }
         }
     }
-    let mark = RGBColor(200, 30, 30);
-    // Je Beschriftung eine Farbe; gleiche Beschriftung (z. B. BPFO 1×–3×) = gleiche Farbe, ein Legendeneintrag
-    let mut groups: Vec<&str> = Vec::new();
-    for (_, label) in vlines {
-        if !groups.contains(&label.as_str()) {
-            groups.push(label.as_str());
-        }
-    }
     for (g, label) in groups.iter().enumerate() {
-        let color = if label.is_empty() {
-            mark
-        } else {
-            PALETTE[(series.len() + g) % PALETTE.len()]
-        };
-        let xs: Vec<f64> = vlines
+        let color = if label.is_empty() { LIMIT } else { group_color(g) };
+        let xs = vlines
             .iter()
             .filter(|v| v.1 == *label)
             .map(|v| tf(v.0, log_x))
-            .filter(|v| v.is_finite() && *v >= x0 && *v <= x1)
-            .collect();
-        if xs.is_empty() {
-            continue;
-        }
-        let a = chart
-            .draw_series(xs.iter().map(|&v| PathElement::new(vec![(v, y0), (v, y1)], color.mix(0.8).stroke_width(2))))
+            .filter(|v| v.is_finite() && *v >= x0 && *v <= x1);
+        chart
+            .draw_series(xs.map(|v| PathElement::new(vec![(v, y0), (v, y1)], color.mix(0.8).stroke_width(2))))
             .map_err(e)?;
-        if !label.is_empty() {
-            a.label(label.to_string())
-                .legend(move |(x, y)| PathElement::new(vec![(x + 10, y - 7), (x + 10, y + 7)], color.stroke_width(3)));
+    }
+    if direct {
+        let size = scaled(16, root.dim_in_pixel().0);
+        let mut marks: Vec<(i32, &str)> = vlines
+            .iter()
+            .map(|v| (tf(v.0, log_x), v.1.as_str()))
+            .filter(|v| v.0.is_finite() && v.0 >= x0 && v.0 <= x1)
+            .map(|v| (chart.backend_coord(&(v.0, y1)).0, v.1))
+            .collect();
+        marks.sort_by_key(|m| m.0);
+        let mut free = i32::MIN;
+        for (x, label) in marks {
+            let half = text_width(label, size) as i32 / 2;
+            if x - half > free {
+                let style = (FONT, size).into_font().color(&INK).pos(Pos::new(HPos::Center, VPos::Bottom));
+                root.draw(&Text::new(label.to_string(), (x, top - 4), style)).map_err(e)?;
+                free = x + half + 4;
+            }
         }
     }
     for ((_, label), v) in hlines.iter().zip(hlines.iter().map(|h| tf(h.0, log_y))) {
         if v.is_finite() && v >= y0 && v <= y1 {
             chart
-                .draw_series(std::iter::once(PathElement::new(vec![(x0, v), (x1, v)], mark.mix(0.7).stroke_width(2))))
+                .draw_series(std::iter::once(PathElement::new(vec![(x0, v), (x1, v)], LIMIT.mix(0.7).stroke_width(2))))
                 .map_err(e)?;
             if !label.is_empty() {
                 chart
                     .draw_series(std::iter::once(Text::new(
                         label.clone(),
                         (x0 + 0.01 * (x1 - x0), v),
-                        (FONT, 14).into_font().color(&mark).pos(Pos::new(HPos::Left, VPos::Bottom)),
+                        (FONT, scaled(16, root.dim_in_pixel().0))
+                            .into_font()
+                            .color(&LIMIT)
+                            .pos(Pos::new(HPos::Left, VPos::Bottom)),
                     )))
                     .map_err(e)?;
             }
         }
     }
-    if legend {
-        chart
-            .configure_series_labels()
-            .position(SeriesLabelPosition::UpperRight)
-            .background_style(WHITE.mix(0.85))
-            .border_style(RGBColor(180, 180, 180))
-            .label_font((FONT, 18))
-            .draw()
-            .map_err(e)?;
-    }
     Ok(())
 }
 
 fn empty(root: &Area, title: &str) -> Result<()> {
-    root.draw(&Text::new(
-        tr_fmt!("{title}: keine darstellbaren Daten", "{title}: no data to display"),
-        (40, 40),
-        (FONT, 22).into_font(),
-    ))
-    .map_err(e)?;
+    let w = root.dim_in_pixel().0;
+    let text = tr_fmt!("{title}: keine darstellbaren Daten", "{title}: no data to display");
+    for (row, line) in wrap_label(&text, w.saturating_sub(80), 22, 3).0.into_iter().enumerate() {
+        root.draw(&Text::new(line, (40, 40 + 28 * row as i32), (FONT, 22).into_font())).map_err(e)?;
+    }
     Ok(())
 }
 
@@ -427,8 +760,6 @@ fn draw_heatmap(root: &Area, title: &str, x_label: &str, y_label: &str, z_label:
     if x.is_empty() || y.is_empty() || z.is_empty() {
         return empty(root, title);
     }
-    let (w, _) = root.dim_in_pixel();
-    let (main, bar) = root.split_horizontally(w as i32 - 130);
     // y-Zeilen ggf. log-transformieren, Zeilen mit y <= 0 entfallen
     let rows: Vec<_> = y.iter().copied().zip(z).filter(|(y, _)| y.is_finite() && (!log_y || *y > 0.0)).collect();
     let yc: Vec<f64> = rows.iter().map(|(y, _)| if log_y { y.log10() } else { *y }).collect();
@@ -442,21 +773,21 @@ fn draw_heatmap(root: &Area, title: &str, x_label: &str, y_label: &str, z_label:
     let (y0, y1) = (ye[0], ye[ye.len() - 1]);
     let xk = nice_ticks(x0, x1, 10);
     let yk = if log_y { log_ticks(y0, y1) } else { nice_ticks(y0, y1, 8) };
+    let (xt, yt) = (Ticks::new(&xk, false, 9), Ticks::new(&yk, log_y, 9));
+    let (main, bar) = header(root, title, &[])?.split_horizontally(root.dim_in_pixel().0 as i32 - 130);
     let mut chart = ChartBuilder::on(&main)
-        .caption(title, (FONT, 27))
         .margin(18)
         .x_label_area_size(62)
         .y_label_area_size(110)
         .build_cartesian_2d(axis(x0..x1, xk), axis(y0..y1, yk))
         .map_err(e)?;
-    let yf = move |v: &f64| tick_label(*v, log_y);
     chart
         .configure_mesh()
         .disable_mesh()
-        .x_desc(x_label)
-        .y_desc(y_label)
-        .x_label_formatter(&|v| fmt_num(*v))
-        .y_label_formatter(&yf)
+        .x_desc(xt.axis_label(x_label))
+        .y_desc(yt.axis_label(y_label))
+        .x_label_formatter(&|v| xt.label(*v))
+        .y_label_formatter(&|v| yt.label(*v))
         .label_style((FONT, 18))
         .axis_desc_style((FONT, 20))
         .draw()
@@ -471,26 +802,28 @@ fn draw_heatmap(root: &Area, title: &str, x_label: &str, y_label: &str, z_label:
         }
     }
     chart.draw_series(cells).map_err(e)?;
-    colorbar(&bar, zmin, zmax, z_label, &VIRIDIS)
+    colorbar(&bar, zmin, zmax, z_label, &VIRIDIS, 80)
 }
 
-fn colorbar(area: &Area, zmin: f64, zmax: f64, label: &str, stops: &[(u8, u8, u8)]) -> Result<()> {
+fn colorbar(area: &Area, zmin: f64, zmax: f64, label: &str, stops: &[(u8, u8, u8)], bottom: u32) -> Result<()> {
     let (zmin, zmax) = if zmax > zmin { (zmin, zmax) } else { pad(zmin, zmax, 0.05) };
+    let ticks = nice_ticks(zmin, zmax, 6);
+    let zt = Ticks::new(&ticks, false, 8);
     let mut cb = ChartBuilder::on(area)
-        .margin_top(60)
-        .margin_bottom(73)
+        .margin_top(18)
+        .margin_bottom(bottom)
         .margin_right(10)
         .y_label_area_size(75)
         .set_label_area_size(LabelAreaPosition::Left, 0)
         .set_label_area_size(LabelAreaPosition::Right, 75)
-        .build_cartesian_2d(0.0..1.0, axis(zmin..zmax, nice_ticks(zmin, zmax, 6)))
+        .build_cartesian_2d(0.0..1.0, axis(zmin..zmax, ticks))
         .map_err(e)?;
     cb.configure_mesh()
         .disable_mesh()
         .disable_x_axis()
-        .y_label_formatter(&|v| fmt_num(*v))
+        .y_label_formatter(&|v| zt.label(*v))
         .label_style((FONT, 13))
-        .y_desc(label)
+        .y_desc(zt.axis_label(label))
         .axis_desc_style((FONT, 14))
         .draw()
         .map_err(e)?;
@@ -532,32 +865,34 @@ fn draw_boxes(root: &Area, title: &str, y_label: &str, items: &[(String, BoxStat
             }
         })
         .collect();
-    let mut chart = ChartBuilder::on(root)
-        .caption(title, (FONT, 27))
+    let body = header(root, title, &[])?;
+    let (w, h) = body.dim_in_pixel();
+    let labels = CategoryLabels::new(&names, w.saturating_sub(146), h, 18);
+    let yk = nice_ticks(y0, y1, 8);
+    let yt = Ticks::new(&yk, false, 9);
+    let mut chart = ChartBuilder::on(&body)
         .margin(18)
-        .x_label_area_size(62)
+        .x_label_area_size(labels.height)
         .y_label_area_size(110)
-        .build_cartesian_2d(
-            axis(-0.5..n as f64 - 0.5, (0..n).map(|i| i as f64).collect()),
-            axis(y0..y1, nice_ticks(y0, y1, 8)),
-        )
+        .build_cartesian_2d(axis(-0.5..n as f64 - 0.5, (0..n).map(|i| i as f64).collect()), axis(y0..y1, yk))
         .map_err(e)?;
-    let xf = move |v: &f64| names.get(v.round().max(0.0) as usize).cloned().unwrap_or_default();
     chart
         .configure_mesh()
-        .x_label_formatter(&xf)
-        .y_label_formatter(&|v| fmt_num(*v))
-        .y_desc(y_label)
+        .x_label_formatter(&|_| String::new())
+        .y_label_formatter(&|v| yt.label(*v))
+        .y_desc(yt.axis_label(y_label))
         .label_style((FONT, 18))
         .axis_desc_style((FONT, 20))
         .bold_line_style(RGBColor(230, 230, 230))
         .draw()
         .map_err(e)?;
+    labels.draw(root, |k| chart.backend_coord(&(k as f64, y0)))?;
     for (i, (_, b)) in items.iter().enumerate() {
         if !box_has_data(b) {
             continue;
         }
-        let c = PALETTE[i % PALETTE.len()];
+        // Die Achse benennt jeden Kanal; eine Farbe genügt.
+        let c = PALETTE[0];
         let x = i as f64;
         let hw = 0.3;
         chart
@@ -578,7 +913,7 @@ fn draw_boxes(root: &Area, title: &str, y_label: &str, items: &[(String, BoxStat
             .map_err(e)?;
         if b.mean.is_finite() {
             chart
-                .draw_series(std::iter::once(TriangleMarker::new((x, b.mean), 7, RGBColor(200, 30, 30).filled())))
+                .draw_series(std::iter::once(TriangleMarker::new((x, b.mean), 7, PALETTE[1].filled())))
                 .map_err(e)?;
         }
         // Ausreißerbereich (Min/Max außerhalb der Whisker)
@@ -595,19 +930,19 @@ fn draw_matrix(root: &Area, title: &str, labels: &[String], values: &[Vec<f64>])
     if n == 0 {
         return empty(root, title);
     }
-    let (w, _) = root.dim_in_pixel();
-    let (main, bar) = root.split_horizontally(w as i32 - 130);
-    let lx = labels.to_vec();
-    let ly = labels.to_vec();
+    let body = header(root, title, &[])?;
+    let (w, h) = body.dim_in_pixel();
+    let (main, bar) = body.split_horizontally(w as i32 - 130);
+    let ly = shorten_all(labels, w * 3 / 10, 14);
+    let y_area = ly.iter().map(|l| text_width(l, 14)).max().unwrap_or(0) + 20;
+    let columns = CategoryLabels::new(labels, w.saturating_sub(166 + y_area), h, 14);
     let keys: Vec<f64> = (0..n).map(|i| i as f64).collect();
     let mut chart = ChartBuilder::on(&main)
-        .caption(title, (FONT, 27))
         .margin(18)
-        .x_label_area_size(62)
-        .y_label_area_size(140)
+        .x_label_area_size(columns.height)
+        .y_label_area_size(y_area)
         .build_cartesian_2d(axis(-0.5..n as f64 - 0.5, keys.clone()), axis(-0.5..n as f64 - 0.5, keys))
         .map_err(e)?;
-    let xf = move |v: &f64| lx.get(v.round().max(0.0) as usize).cloned().unwrap_or_default();
     // Zeile 0 oben
     let yf = move |v: &f64| {
         let i = v.round() as i64;
@@ -620,11 +955,12 @@ fn draw_matrix(root: &Area, title: &str, labels: &[String], values: &[Vec<f64>])
     chart
         .configure_mesh()
         .disable_mesh()
-        .x_label_formatter(&xf)
+        .x_label_formatter(&|_| String::new())
         .y_label_formatter(&yf)
         .label_style((FONT, 14))
         .draw()
         .map_err(e)?;
+    columns.draw(root, |k| chart.backend_coord(&(k as f64, -0.5)))?;
     let font_size = if n <= 6 {
         18
     } else if n <= 12 {
@@ -659,7 +995,7 @@ fn draw_matrix(root: &Area, title: &str, labels: &[String], values: &[Vec<f64>])
             }
         }
     }
-    colorbar(&bar, -1.0, 1.0, tr!("Korrelation", "Correlation"), &DIVERGING)
+    colorbar(&bar, -1.0, 1.0, tr!("Korrelation", "Correlation"), &DIVERGING, 18 + columns.height)
 }
 
 #[cfg(test)]
@@ -672,6 +1008,48 @@ mod tests {
         assert_eq!(nice_ticks(0.0, 10.0, 5), vec![0.0, 2.0, 4.0, 6.0, 8.0, 10.0]);
         let t = nice_ticks(-0.013, 0.021, 6);
         assert!(t.len() >= 4 && t.len() <= 10, "{t:?}");
+    }
+
+    #[test]
+    fn tick_labels_stay_distinct_at_large_offsets() {
+        for (lo, hi) in [
+            (0.0, 2.0),
+            (259_200.0, 259_201.0),
+            (1.7e9, 1.7e9 + 1.8),
+            (1_013_247.0, 1_013_253.0),
+            (-5e8, 5e8),
+            (2e-7, 9e-7),
+            (-100_000.4, -100_000.1),
+        ] {
+            let at = nice_ticks(lo, hi, 10);
+            let ticks = Ticks::new(&at, false, 9);
+            let mut text = ticks.text.clone();
+            text.sort();
+            text.dedup();
+            assert_eq!(text.len(), at.len(), "{lo}..{hi}: {:?}", ticks.text);
+            assert!(ticks.text.iter().all(|t| t.chars().count() <= 9), "{:?}", ticks.text);
+        }
+        let epoch = Ticks::new(&nice_ticks(1.7e9, 1.7e9 + 1.8, 10), false, 9);
+        assert_eq!(epoch.axis_label("Zeit [s]"), "Zeit [s]   (Skala + 1700000000)");
+        assert_eq!(epoch.text[1], "0,2");
+        assert_eq!(
+            Ticks::new(&log_ticks(0.0, 6.0), true, 9).text,
+            ["1", "10", "100", "1000", "10000", "100000", "1e6"]
+        );
+    }
+
+    #[test]
+    fn long_names_are_shortened_but_stay_distinct() {
+        let names: Vec<String> = (1..=8)
+            .map(|k| format!("Pruefstand3.Antriebsstrang.Lager_{k}_Seite.Beschleunigung_radial"))
+            .collect();
+        let short = shorten_all(&names, 200, 14);
+        assert!(short.iter().all(|s| text_width(s, 14) <= 200), "{short:?}");
+        assert_eq!(short.iter().collect::<std::collections::HashSet<_>>().len(), 8, "{short:?}");
+        let (lines, complete) = wrap_label("Beschleunigung_Lager_1", text_width("Beschleunigung_", 18) + 2, 18, 3);
+        assert!(complete && lines.len() == 2, "{lines:?}");
+        let (lines, complete) = wrap_label("Beschleunigung_Lager_1", 60, 18, 3);
+        assert!(!complete && lines.concat().ends_with('1'), "{lines:?}");
     }
 
     #[test]

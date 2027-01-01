@@ -82,8 +82,8 @@ impl Signal {
         Self::validate_time_axis(ch, fs_override.is_some())?;
         let fs = fs_override.or(ch.sample_rate()).ok_or_else(|| {
             anyhow::anyhow!(tr_fmt!(
-                "Kanal '{}': Abtastrate unbekannt – bitte in der Kopfzeile manuell setzen",
-                "Channel '{}': sampling rate unknown – please set it manually in the header",
+                "Kanal '{}': Abtastrate unbekannt – bitte manuell angeben (in der Oberfläche links unter „Kanaldetails“)",
+                "Channel '{}': sampling rate unknown – please specify it (in the application under Channel details on the left)",
                 ch.name
             ))
         })?;

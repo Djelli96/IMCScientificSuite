@@ -2,14 +2,14 @@
 //! Kapitel mit Aufzählungen, Tabellen (Zeilenumbruch, Kopfzeile auf Folgeseiten
 //! wiederholt) und Abbildungen, Kopf-/Fußzeile mit „Seite x von y“.
 
-mod font;
+pub(super) mod font;
 mod writer;
 
 use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use super::document::{Block, Composed, ReportData, creation_stamp};
+use super::document::{Block, Composed, ReportData, column_widths, creation_stamp, split_columns};
 use super::model::{Table, Value};
 use crate::APP_NAME;
 
@@ -180,22 +180,11 @@ impl Layout {
     fn table(&mut self, t: &Table) {
         const MAX_COLUMNS: usize = 8;
         if t.headers.len() > MAX_COLUMNS {
-            for start in (1..t.headers.len()).step_by(MAX_COLUMNS - 1) {
-                if start > 1 {
+            for (k, part) in split_columns(t, MAX_COLUMNS).iter().enumerate() {
+                if k > 0 {
                     self.new_page();
                 }
-                let end = (start + MAX_COLUMNS - 1).min(t.headers.len());
-                let columns = std::iter::once(0).chain(start..end).collect::<Vec<_>>();
-                self.table(&Table {
-                    title: tr_fmt!("{} (Spalten {}–{})", "{} (columns {}–{})", t.title, start + 1, end),
-                    headers: columns.iter().map(|&index| t.headers[index].clone()).collect(),
-                    rows: t
-                        .rows
-                        .iter()
-                        .map(|row| columns.iter().map(|&index| row.get(index).cloned().unwrap_or_else(|| "".into())).collect())
-                        .collect(),
-                    note: if end == t.headers.len() { t.note.clone() } else { None },
-                });
+                self.table(part);
             }
             return;
         }
@@ -205,55 +194,16 @@ impl Layout {
         let lead = size * 1.25;
         let avail = RIGHT - LEFT;
         let headers: Vec<String> = t.headers.iter().map(|h| sanitize(h)).collect();
-        let rows: Vec<Vec<(String, bool)>> = t
-            .rows
-            .iter()
-            .map(|r| {
-                (0..ncol)
-                    .map(|c| {
-                        r.get(c)
-                            .map(|v| (sanitize(&v.display()), matches!(v, Value::Num(_) | Value::Int(_))))
-                            .unwrap_or_default()
-                    })
-                    .collect()
+        let text: Vec<Vec<String>> = t.display_rows().iter().map(|r| r.iter().map(|s| sanitize(s)).collect()).collect();
+        let widths = column_widths(&headers, &text, size, pad, avail);
+        let rows: Vec<Vec<(String, bool)>> = text
+            .into_iter()
+            .zip(&t.rows)
+            .map(|(cells, values)| {
+                let mut cells = cells.into_iter().zip(values).map(|(s, v)| (s, matches!(v, Value::Num(_) | Value::Int(_))));
+                (0..ncol).map(|_| cells.next().unwrap_or_default()).collect()
             })
             .collect();
-        // natürliche Spaltenbreiten
-        let mut natural: Vec<f64> = headers.iter().map(|h| text_width(h, size, true) + 2.0 * pad).collect();
-        natural.resize(ncol, 20.0);
-        for r in rows.iter().take(300) {
-            for (c, (s, _)) in r.iter().enumerate() {
-                natural[c] = natural[c].max(text_width(s, size, false) + 2.0 * pad);
-            }
-        }
-        // Mindestbreite: längstes Einzelwort, damit Wörter möglichst nicht getrennt werden
-        let mut min_word: Vec<f64> = vec![0.0; ncol];
-        for (c, h) in headers.iter().enumerate() {
-            min_word[c] = h.split(' ').map(|w| text_width(w, size, true)).fold(0.0, f64::max) + 2.0 * pad;
-        }
-        for r in rows.iter().take(300) {
-            for (c, (s, _)) in r.iter().enumerate() {
-                min_word[c] = min_word[c].max(s.split(' ').map(|w| text_width(w, size, false)).fold(0.0, f64::max) + 2.0 * pad);
-            }
-        }
-        let widths: Vec<f64> = if natural.iter().sum::<f64>() <= avail {
-            natural.clone()
-        } else {
-            let fair = avail / ncol as f64;
-            let mut w: Vec<f64> = natural.iter().zip(&min_word).map(|(n, m)| n.min(fair.max(*m).min(1.8 * fair))).collect();
-            let used: f64 = w.iter().sum();
-            if used > avail {
-                w.iter_mut().for_each(|x| *x *= avail / used);
-            }
-            let rest = avail - w.iter().sum::<f64>();
-            let want: f64 = natural.iter().zip(&w).map(|(n, a)| n - a).sum();
-            if want > 0.0 {
-                for (wi, n) in w.iter_mut().zip(&natural) {
-                    *wi += rest * (n - *wi) / want;
-                }
-            }
-            w
-        };
         let total_w: f64 = widths.iter().sum();
         if !t.title.is_empty() {
             self.ensure(14.0 + 3.0 * lead + 2.0 * pad);
@@ -333,7 +283,9 @@ impl Layout {
         let (iw, ih) = img.dimensions();
         let w = RIGHT - LEFT;
         let h = w * ih as f64 / iw as f64;
-        self.ensure(h + 26.0);
+        let caption = wrap(&sanitize(caption), 8.5, false, w);
+        let caption_h = 11.0 * caption.len() as f64;
+        self.ensure(h + 15.0 + caption_h);
         let idx = self.images.len();
         self.images.push(Image {
             width: iw,
@@ -343,10 +295,12 @@ impl Layout {
         self.page_images.push(idx);
         self.y -= h + 4.0;
         self.raw(&format!("q {w:.2} 0 0 {h:.2} {LEFT:.2} {:.2} cm /Im{idx} Do Q\n", self.y));
-        let cap = sanitize(caption);
-        let cw = text_width(&cap, 8.5, false);
-        self.y -= 13.0;
-        self.text(LEFT + (w - cw).max(0.0) / 2.0, self.y + 2.0, 8.5, Font::Italic, (0.3, 0.3, 0.3), &cap);
+        self.y -= 2.0;
+        for line in &caption {
+            self.y -= 11.0;
+            let x = LEFT + (w - text_width(line, 8.5, false)).max(0.0) / 2.0;
+            self.text(x, self.y + 2.0, 8.5, Font::Italic, (0.3, 0.3, 0.3), line);
+        }
         self.y -= 12.0;
         Ok(())
     }

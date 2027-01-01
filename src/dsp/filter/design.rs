@@ -176,8 +176,10 @@ fn zpk2sos(f: Zpk) -> Vec<Sos> {
     for ch in it.by_ref() {
         pairs.push((ch[0], ch.get(1).copied()));
     }
-    // Pole nach Nähe zum Einheitskreis sortieren (nächste zuletzt – wie scipy)
-    pairs.sort_by(|a, b| a.0.norm().total_cmp(&b.0.norm()));
+    // Die Pole nahe am Einheitskreis wählen ihre Nullstellen zuerst (wie scipy). Sonst
+    // verbrauchen entfernte Pole z. B. die Nullstellen bei z = 1, und die Biquads der
+    // tiefen Bandgrenze bekommen eine riesige Zwischenverstärkung.
+    pairs.sort_by(|a, b| b.0.norm().total_cmp(&a.0.norm()));
 
     let mut sos = Vec::new();
     for (p1, p2) in pairs {
@@ -220,6 +222,8 @@ fn zpk2sos(f: Zpk) -> Vec<Sos> {
         };
         sos.push([b[0], b[1], b[2], a[0], a[1], a[2]]);
     }
+    // Ausgabereihenfolge wie scipy: Pole nahe am Einheitskreis zuletzt
+    sos.reverse();
     if let Some(first) = sos.first_mut() {
         first[0] *= f.k;
         first[1] *= f.k;

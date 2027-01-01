@@ -17,6 +17,15 @@ pub fn parse_structure(buf: &[u8]) -> Result<ImcFile> {
     let mut pending_cd: Option<CdInfo> = None;
 
     for key in &keys {
+        if &key.name == b"CF" && !file.key_list.is_empty() {
+            // A further CF key starts an independently numbered recording.
+            file.section += 1;
+            file.codepage = None;
+            file.global_trigger = None;
+            file.group_ids.clear();
+            current_group_name.clear();
+            pending_cd = None;
+        }
         file.key_list.push((key.name_str(), key.version, key.offset, key.content.len()));
         if let Err(e) = handle_key(&mut file, key, &mut current_group_name, &mut pending_cd) {
             let msg = tr_fmt!("Key {} @ {}: {e}", "Key {} @ {}: {e}", key.name_str(), key.offset);
@@ -32,6 +41,7 @@ pub fn parse_structure(buf: &[u8]) -> Result<ImcFile> {
     if file.groups.is_empty() && file.metadata.single_values.is_empty() && file.metadata.texts.is_empty() {
         anyhow::bail!(tr!("Die Datei enthält keine Kanäle (kein CG-Key)", "The file contains no channels (no CG key)"));
     }
+    inflate_blocks(buf, &mut file)?;
     Ok(file)
 }
 
@@ -88,6 +98,7 @@ fn handle_key(file: &mut ImcFile, key: &RawKey<'_>, group_name: &mut String, pen
             let idx = f.int()?;
             *group_name = f.sized_text().unwrap_or_default();
             let comment = f.sized_text().unwrap_or_default();
+            let idx = file.group_id(idx);
             file.metadata.groups.insert(
                 idx,
                 GroupInfo {
@@ -101,14 +112,16 @@ fn handle_key(file: &mut ImcFile, key: &RawKey<'_>, group_name: &mut String, pen
             let idx = f.int()?;
             let name = f.sized_text().unwrap_or_default();
             let text = f.sized_text().unwrap_or_default();
-            if let Some(g) = file.groups.last_mut() {
+            let comment = f.sized_text().unwrap_or_default();
+            let idx = file.group_id(idx);
+            if let Some(g) = last_group(file) {
                 g.texts.push(format!("{name}: {text}"));
             }
             file.metadata.texts.push(NamedText {
                 group: idx,
                 name,
                 text,
-                comment: f.sized_text().unwrap_or_default(),
+                comment,
             });
         }
         b"CG" => {
@@ -119,6 +132,7 @@ fn handle_key(file: &mut ImcFile, key: &RawKey<'_>, group_name: &mut String, pen
                 dimension: f.int().unwrap_or(1),
             };
             file.groups.push(ChannelGroup {
+                section: file.section,
                 cg: Some(cg),
                 cd: pending_cd.clone(),
                 trigger: file.global_trigger,
@@ -142,7 +156,7 @@ fn handle_key(file: &mut ImcFile, key: &RawKey<'_>, group_name: &mut String, pen
                 cd.x0 = f.opt_float();
                 cd.pretrigger_application = f.opt_int();
             }
-            match file.groups.last_mut() {
+            match last_group(file) {
                 Some(g) if g.components.is_empty() => g.cd = Some(cd),
                 Some(g) => g.components.last_mut().unwrap().cd = Some(cd),
                 _ => *pending_cd = Some(cd),
@@ -157,8 +171,18 @@ fn handle_key(file: &mut ImcFile, key: &RawKey<'_>, group_name: &mut String, pen
                 hour: f.int()?,
                 minute: f.int()?,
                 second: f.float()?,
+                utc_offset_minutes: match key.version {
+                    1 => None,
+                    2 => Some(f.int()?),
+                    version => anyhow::bail!(tr_fmt!("NT-Version {version} wird nicht unterstützt", "unsupported NT version {version}")),
+                },
             };
-            match file.groups.last_mut() {
+            // Same bounds as a .NET DateTimeOffset in the reference reader.
+            anyhow::ensure!(
+                t.utc_offset_minutes.is_none_or(|offset| offset.abs() <= 14 * 60),
+                tr!("NT: ungültige Zeitzone", "NT: invalid time zone")
+            );
+            match last_group(file) {
                 Some(g) if g.components.is_empty() => g.trigger = Some(t),
                 Some(g) => g.components.last_mut().unwrap().trigger = Some(t),
                 None => file.global_trigger = Some(t),
@@ -194,9 +218,13 @@ fn handle_key(file: &mut ImcFile, key: &RawKey<'_>, group_name: &mut String, pen
             current_component(file)?.cp = Some(cp);
         }
         b"Cb" => {
-            let buffers = parse_cb(key.content)?;
+            let mut buffers = parse_cb(key.content)?;
+            for buffer in &mut buffers {
+                buffer.section = file.section;
+                buffer.key_offset = key.offset;
+            }
             file.buffers.extend_from_slice(&buffers);
-            if let Some(comp) = file.groups.last_mut().and_then(|g| g.components.last_mut()) {
+            if let Some(comp) = last_group(file).and_then(|g| g.components.last_mut()) {
                 comp.buffers.extend(buffers);
             }
         }
@@ -218,6 +246,7 @@ fn handle_key(file: &mut ImcFile, key: &RawKey<'_>, group_name: &mut String, pen
             let index_bit = f.int()?;
             let name = f.sized_text()?;
             let comment = f.sized_text().unwrap_or_default();
+            let group_index = file.group_id(group_index);
             current_component(file)?.channels.push(ChannelBinding {
                 group: group_index,
                 bit_index: index_bit,
@@ -231,14 +260,16 @@ fn handle_key(file: &mut ImcFile, key: &RawKey<'_>, group_name: &mut String, pen
             g.is_digital = index_bit != 0;
         }
         b"CS" => {
-            // Inhalt: "<index>,<binärdaten>"
-            let comma = key.content.iter().position(|&b| b == b',').ok_or_else(|| anyhow::anyhow!("CS ohne Index"))?;
-            let index: i64 = std::str::from_utf8(&key.content[..comma])?.trim().parse()?;
-            file.sample_blocks.push(SampleBlock {
-                index,
-                data_offset: key.content_offset + comma + 1,
-                data_len: key.content.len() - comma - 1,
-            });
+            let block = parse_cs(file, key)?;
+            let id = (block.section, block.index);
+            if file.sample_blocks.iter().any(|other| (other.section, other.index) == id) {
+                file.warnings.push(tr_fmt!(
+                    "CS-Index {} ist mehrfach vergeben; Kanäle erhalten den ersten Block nach ihrer Beschreibung",
+                    "CS index {} occurs more than once; channels use the first block after their descriptors",
+                    block.index
+                ));
+            }
+            file.sample_blocks.push(block);
         }
         b"CI" => {
             retain_key(file, key);
@@ -250,6 +281,7 @@ fn handle_key(file: &mut ImcFile, key: &RawKey<'_>, group_name: &mut String, pen
             let value = super::decode::decode_value(f.binary(fmt.size())?, fmt, file.processor != 2);
             let unit = f.sized_text()?;
             let comment = f.sized_text().unwrap_or_default();
+            let group = file.group_id(group);
             file.metadata.single_values.push(SingleValue {
                 group,
                 name,
@@ -260,7 +292,12 @@ fn handle_key(file: &mut ImcFile, key: &RawKey<'_>, group_name: &mut String, pen
         }
         b"ND" | b"NU" | b"Np" | b"NE" | b"Ca" | b"CZ" | b"CV" | b"Cv" | b"Ce" => {
             retain_key(file, key);
-            if matches!(&key.name, b"NE" | b"CV" | b"Cv" | b"Ce") {
+            if &key.name == b"Cv"
+                && let Some(group) = last_group(file)
+            {
+                // build_channel reports the affected channel by name.
+                group.has_events = true;
+            } else if matches!(&key.name, b"NE" | b"CV" | b"Cv" | b"Ce") {
                 file.warnings.push(tr_fmt!(
                     "{}: BUS-/Event-Beschreibungen erhalten; Dekodierung wird nicht unterstützt",
                     "{}: BUS/event descriptors retained; decoding is not supported",
@@ -292,7 +329,7 @@ fn retain_key(file: &mut ImcFile, key: &RawKey<'_>) {
     };
     let name = format!("{}@{}:v{}", key.name_str(), key.offset, key.version);
     file.metadata.properties.insert(name.clone(), value.clone());
-    if let Some(g) = file.groups.last_mut() {
+    if let Some(g) = last_group(file) {
         if let Some(c) = g.components.last_mut() {
             c.properties.insert(name, value);
         } else {
@@ -350,6 +387,8 @@ fn parse_cb_buffers(bytes: &[u8], n: usize, user_bytes: usize, has_event_field: 
             false
         };
         out.push(BufferInfo {
+            section: 0,
+            key_offset: 0,
             buffer_ref,
             sample_key_index,
             offset_in_cs,
@@ -368,8 +407,109 @@ fn parse_cb_buffers(bytes: &[u8], n: usize, user_bytes: usize, has_event_field: 
     Ok(out)
 }
 
+/// The most recent field of the current CF section.
+fn last_group(file: &mut ImcFile) -> Option<&mut ChannelGroup> {
+    let section = file.section;
+    file.groups.last_mut().filter(|group| group.section == section)
+}
+
+impl ImcFile {
+    /// Keep group numbers of concatenated recordings apart; zero means "no group".
+    fn group_id(&mut self, id: i64) -> i64 {
+        if self.section == 0 || id == 0 {
+            return id;
+        }
+        if let Some(&mapped) = self.group_ids.get(&id) {
+            return mapped;
+        }
+        let channels = self.groups.iter().flat_map(|g| &g.components).flat_map(|c| &c.channels).map(|c| c.group);
+        let metadata = &self.metadata;
+        let used: std::collections::BTreeSet<i64> = metadata
+            .groups
+            .keys()
+            .copied()
+            .chain(metadata.texts.iter().map(|t| t.group))
+            .chain(metadata.single_values.iter().map(|v| v.group))
+            .chain(channels)
+            .collect();
+        let mapped = if used.contains(&id) {
+            (1..).find(|candidate| !used.contains(candidate)).unwrap()
+        } else {
+            id
+        };
+        self.group_ids.insert(id, mapped);
+        mapped
+    }
+}
+
+/// CS v1: `<index>,<data>`; CS v2: `<index>,<compression>,<length>,<data>`.
+fn parse_cs(file: &ImcFile, key: &RawKey<'_>) -> Result<SampleBlock> {
+    let mut f = Fields::new(key.content, "CS");
+    let index = f.int()?;
+    let mut declared = None;
+    let compressed = match key.version {
+        1 => false,
+        2 => {
+            let compression = f.int()?;
+            declared = Some(f.usize()?);
+            match compression {
+                0 => false,
+                1 => true,
+                code => anyhow::bail!(tr_fmt!("unbekannte Kompression {code}", "unknown compression {code}")),
+            }
+        }
+        version => anyhow::bail!(tr_fmt!("CS-Version {version} wird nicht unterstützt", "unsupported CS version {version}")),
+    };
+    anyhow::ensure!(f.position() <= key.content.len(), tr!("CS ohne Messdaten", "CS without sample data"));
+    let available = key.content.len() - f.position();
+    Ok(SampleBlock {
+        section: file.section,
+        index,
+        data_offset: key.content_offset + f.position(),
+        data_len: declared.map_or(available, |length| length.min(available)),
+        little_endian: file.processor != 2,
+        compressed,
+        inflated: None,
+    })
+}
+
+/// Decompress after all descriptors are known: no block needs to yield more
+/// bytes than its buffers address, which also bounds decompression bombs.
+fn inflate_blocks(buf: &[u8], file: &mut ImcFile) -> Result<()> {
+    use std::io::Read;
+    for i in 0..file.sample_blocks.len() {
+        let block = file.sample_blocks[i];
+        if !block.compressed {
+            continue;
+        }
+        let needed = file
+            .buffers
+            .iter()
+            .filter(|b| (b.section, b.sample_key_index) == (block.section, block.index))
+            .map(|b| b.offset_in_cs.saturating_add(b.size))
+            .max()
+            .unwrap_or(0);
+        let input = buf.get(block.data_offset..).and_then(|tail| tail.get(..block.data_len)).unwrap_or_default();
+        let mut output = Vec::new();
+        // One extra byte makes the decoder verify the checksum of a full block.
+        flate2::read::ZlibDecoder::new(input)
+            .take(u64::try_from(needed)?.saturating_add(1))
+            .read_to_end(&mut output)
+            .with_context(|| {
+                tr_fmt!(
+                    "CS-Block {} kann nicht entpackt werden (ZLIB)",
+                    "Cannot decompress CS block {} (ZLIB)",
+                    block.index
+                )
+            })?;
+        file.sample_blocks[i].inflated = Some(file.inflated.len());
+        file.inflated.push(output);
+    }
+    Ok(())
+}
+
 fn current_group(file: &mut ImcFile) -> Result<&mut ChannelGroup> {
-    if file.groups.is_empty() {
+    if last_group(file).is_none() {
         file.warnings.push(
             tr!(
                 "Komponente vor dem ersten CG-Key – implizite Gruppe angelegt",
@@ -377,13 +517,17 @@ fn current_group(file: &mut ImcFile) -> Result<&mut ChannelGroup> {
             )
             .into(),
         );
-        file.groups.push(ChannelGroup::default());
+        file.groups.push(ChannelGroup {
+            section: file.section,
+            trigger: file.global_trigger,
+            ..Default::default()
+        });
     }
     Ok(file.groups.last_mut().unwrap())
 }
 
 fn current_component(file: &mut ImcFile) -> Result<&mut Component> {
-    let needs_implicit = file.groups.last().map(|g| g.components.is_empty()).unwrap_or(true);
+    let needs_implicit = last_group(file).map(|g| g.components.is_empty()).unwrap_or(true);
     if needs_implicit {
         file.warnings.push(
             tr!(

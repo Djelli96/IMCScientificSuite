@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use scientific_suite::acceptance::TestProfile;
+use scientific_suite::{acceptance::TestProfile, locale::Language};
 use serde::{Deserialize, Serialize};
 
 const HELP: &str = "imc_compare_runs REFERENCE.json CANDIDATE.json [CANDIDATE.json ...]
@@ -18,6 +18,7 @@ to stdout; does not modify inputs or reevaluate verdicts. Candidate statistics
 exclude unavailable values and omit the reference. Exit: 0 comparable, 2 error.";
 
 fn main() -> ExitCode {
+    Language::from_env().set();
     let paths: Vec<_> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     if paths.iter().any(|path| path == Path::new("--help") || path == Path::new("-h")) {
         println!("{HELP}");

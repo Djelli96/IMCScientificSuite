@@ -3,14 +3,15 @@
 
 use eframe::egui;
 
-use super::{combo, int, log_err, num, primary, run_tip, section};
+use super::{channel_pair, combo, int, num, run_tip, section};
 use crate::analysis::uncertainty::{Distribution, TypeB};
 use crate::analysis::{anomaly, quality, resampling, uncertainty};
 use crate::data::{Channel, Derivation, DerivationOperation, XAxis};
 use crate::dsp::decimate_minmax;
 use crate::dsp::filter::{FilterKind, FilterSpec};
 use crate::gui::app::App;
-use crate::gui::worker::Output;
+use crate::gui::number;
+use crate::gui::source::parameter;
 use crate::report::{AnalysisOutput, PlotSpec, Series, Table, fmt_num};
 
 /// Lücken (NaN) linear überbrücken, damit IIR-Filter nicht „vergiftet“ werden.
@@ -214,7 +215,7 @@ pub fn params(ui: &mut egui::Ui, app: &mut App) {
                 num(ui, tr!("Welligkeit", "Ripple"), &mut f.ripple_db, 0.01..=6.0, 0.05, "dB");
             }
         } else {
-            int(ui, tr!("Fensterlänge", "Window length"), &mut f.order, 3..=100_001);
+            int(ui, tr!("Fensterlänge", "Window length"), &mut app.state.p.filter_window, 3..=100_001);
             ui.label(tr!("Werte", "Samples"));
             if f.kind == FilterKind::SavitzkyGolay {
                 int(ui, tr!("Polynomgrad", "Polynomial degree"), &mut f.poly, 1..=10);
@@ -250,7 +251,7 @@ pub fn params(ui: &mut egui::Ui, app: &mut App) {
                 "The primary channel remains unchanged. Regular acquisition blocks are filtered separately when downsampling. An interval limit of 0 uses documented segment boundaries and missing values only."
             ),
         ) {
-            resampling_action(app);
+            run_resampling(app);
         }
     });
     ui.horizontal_wrapped(|ui| {
@@ -262,9 +263,8 @@ pub fn params(ui: &mut egui::Ui, app: &mut App) {
                 "Signal-Rausch-Abstand, Klirrfaktor, Drift, Offset, Rauschboden, Ausreißer und Übersteuerung (Clipping) mit Gesamtbewertung",
                 "Signal-to-noise ratio, harmonic distortion, drift, offset, noise floor, outliers, clipping and an overall quality rating"
             ),
-        ) && let Some(s) = primary(app)
-        {
-            app.analyze(tr!("Datenqualität", "Data quality"), move || Ok(vec![quality::quality_analysis(&s)]));
+        ) {
+            app.analyze_primary(tr!("Datenqualität", "Data quality"), vec![], |s| Ok(vec![quality::quality_analysis(&s)]));
         }
         ui.separator();
         section(ui, tr!("Ausreißer", "Outliers"));
@@ -285,9 +285,8 @@ pub fn params(ui: &mut egui::Ui, app: &mut App) {
             ),
         ) {
             let c = app.state.p.contamination;
-            if let Some(s) = primary(app) {
-                app.analyze(tr!("Ausreißer", "Outliers"), move || Ok(vec![anomaly::anomaly_analysis(&s, c)]));
-            }
+            let settings = vec![parameter(tr!("Erwarteter Anteil", "Expected fraction"), c, "")];
+            app.analyze_primary(tr!("Ausreißer", "Outliers"), settings, move |s| Ok(vec![anomaly::anomaly_analysis(&s, c)]));
         }
     });
     ui.horizontal_wrapped(|ui| {
@@ -313,11 +312,19 @@ pub fn params(ui: &mut egui::Ui, app: &mut App) {
         ) {
             let tb = app.state.p.type_b.clone();
             let k = (!app.state.p.coverage_k_automatic).then_some(app.state.p.coverage_k);
-            if let Some(s) = primary(app) {
-                app.analyze(tr!("Messunsicherheit", "Measurement uncertainty"), move || {
-                    Ok(vec![uncertainty::gum(&s, &tb, k)?])
-                });
-            }
+            let settings = tb
+                .iter()
+                .map(|entry| {
+                    parameter(
+                        &tr_fmt!("Typ B: {}", "Type B: {}", entry.name),
+                        format!("{} ({})", fmt_num(entry.half_width), entry.distribution.name()),
+                        "",
+                    )
+                })
+                .collect();
+            app.analyze_primary(tr!("Messunsicherheit", "Measurement uncertainty"), settings, move |s| {
+                Ok(vec![uncertainty::gum(&s, &tb, k)?])
+            });
         }
     });
     egui::CollapsingHeader::new(tr_fmt!("Beiträge Typ B ({})", "Type B contributions ({})", app.state.p.type_b.len()))
@@ -331,7 +338,7 @@ pub fn params(ui: &mut egui::Ui, app: &mut App) {
             for (i, b) in app.state.p.type_b.iter_mut().enumerate() {
                 ui.horizontal(|ui| {
                     ui.add(egui::TextEdit::singleline(&mut b.name).desired_width(200.0));
-                    ui.add(egui::DragValue::new(&mut b.half_width).range(0.0..=f64::MAX).speed(0.001).max_decimals(6));
+                    ui.add(number::drag(&mut b.half_width).range(0.0..=f64::MAX).speed(0.001).max_decimals(6));
                     combo(ui, &format!("tb-dist-{i}"), "", &mut b.distribution, &Distribution::ALL, Distribution::name);
                     if ui.small_button("✖").on_hover_text(tr!("Beitrag entfernen", "Remove contribution")).clicked() {
                         remove = Some(i);
@@ -352,53 +359,41 @@ pub fn params(ui: &mut egui::Ui, app: &mut App) {
 }
 
 fn filter_action(app: &mut App) {
-    let Some(data) = app.state.active_data() else { return };
-    let dataset = data.ds.clone();
     let index = app.state.primary;
-    let Some(ch) = dataset.channels.get(index) else { return };
-    let revision = data.revision.clone();
-    let spec = app.state.p.filter.clone();
-    let rate_override = app.state.fs_override();
-    app.spawn_analysis(tr_fmt!("Filter {}", "Filter {}", ch.name), move || {
-        let (channel, result) = filter_channel(&dataset.channels[index], rate_override, &spec)?;
-        Ok(Output::NewChannel {
-            revision,
-            channel: Box::new(channel),
-            result: Some(result),
-        })
+    let Some(name) = app
+        .state
+        .active_data()
+        .and_then(|data| data.ds.channels.get(index))
+        .map(|channel| channel.name.clone())
+    else {
+        return;
+    };
+    let spec = app.state.p.filter_spec();
+    app.derive_channel(tr_fmt!("Filter {name}", "Filter {name}"), vec![], move |input| {
+        let (channel, result) = filter_channel(input.recorded(index)?, input.manual_rate(index), &spec)?;
+        Ok((channel, Some(result)))
     });
 }
 
-fn resampling_action(app: &mut App) {
-    let Some(data) = app.state.active_data() else { return };
-    let dataset = data.ds.clone();
-    let revision = data.revision.clone();
-    let primary = app.state.primary;
-    let secondary = app.state.p.resample_to_reference.then_some(app.state.secondary);
-    if secondary == Some(primary) {
-        log_err(
-            app,
-            anyhow::anyhow!(tr!("Bitte einen anderen Zweitkanal wählen", "Select a different secondary channel")),
-        );
-        return;
+pub(in crate::gui) fn run_resampling(app: &mut App) {
+    let mut primary = app.state.primary;
+    let mut secondary = None;
+    if app.state.p.resample_to_reference {
+        let Some((source, reference)) = channel_pair(app) else { return };
+        (primary, secondary) = (source, Some(reference));
     }
     let settings = resampling::Settings {
         rate_hz: app.state.p.resample_rate_hz,
         max_gap_s: (app.state.p.resample_max_gap_s > 0.0).then_some(app.state.p.resample_max_gap_s),
     };
-    app.spawn_analysis(tr!("Zeitgitter umrechnen", "Resampling time grid"), move || {
-        let Some(source) = dataset.channels.get(primary) else {
-            anyhow::bail!(tr!("Hauptkanal fehlt", "Primary channel not available"));
-        };
-        let reference = secondary
-            .map(|index| {
-                dataset
-                    .channels
-                    .get(index)
-                    .ok_or_else(|| anyhow::anyhow!(tr!("Zeitreferenz fehlt", "Reference time channel not available")))
-            })
-            .transpose()?;
-        let result = resampling::resample(source, settings, reference)?;
+    let mut parameters = vec![];
+    if let Some(gap) = settings.max_gap_s {
+        parameters.push(parameter(tr!("Max. Stützstellenabstand", "Maximum sample interval"), gap, "s"));
+    }
+    app.derive_channel(tr!("Zeitgitter umrechnen", "Resampling time grid"), parameters, move |input| {
+        let source = input.channel(primary)?;
+        let reference = secondary.map(|index| input.channel(index)).transpose()?;
+        let result = resampling::resample(&source, settings, reference.as_deref())?;
         let mut report = AnalysisOutput::new(tr!("Zeitgitter", "Time grid"), tr!("Resampling", "Resampling"), source.label());
         report.tables.push(Table::key_values(
             tr!("Neuer Kanal", "Derived channel"),
@@ -423,11 +418,7 @@ fn resampling_action(app: &mut App) {
                 .into(),
             );
         }
-        Ok(Output::NewChannel {
-            revision,
-            channel: Box::new(result.channel),
-            result: Some(report),
-        })
+        Ok((result.channel, Some(report)))
     });
 }
 

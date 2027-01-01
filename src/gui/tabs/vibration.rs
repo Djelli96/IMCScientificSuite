@@ -4,13 +4,14 @@
 
 use eframe::egui;
 
-use super::{aligned_pair, channel_hint, combo, num, primary, run_tip, section};
+use super::{channel_hint, channel_pair, combo, num, run_tip, section};
 use crate::analysis::quantity::Quantity;
 use crate::analysis::vibration::{self, BearingGeometry, SpeedSource};
 use crate::analysis::{norms, vibration::integration_analysis};
 use crate::data::{Channel, XAxis};
 use crate::gui::app::App;
-use crate::gui::worker::Output;
+use crate::gui::source::{Parameter, parameter};
+use crate::report::fmt_num;
 
 const MOTION: [Quantity; 3] = [Quantity::Acceleration, Quantity::Velocity, Quantity::Displacement];
 
@@ -36,9 +37,7 @@ pub fn params(ui: &mut egui::Ui, app: &mut App) {
             ),
         ) {
             let (c, f) = (app.state.p.machine_class, app.state.p.f_low);
-            if let Some(s) = primary(app) {
-                app.analyze("ISO 10816", move || Ok(vec![norms::iso_10816(&s, c, f)?]));
-            }
+            app.analyze_primary("ISO 10816", vec![], move |s| Ok(vec![norms::iso_10816(&s, c, f)?]));
         }
         if run_tip(
             ui,
@@ -47,9 +46,8 @@ pub fn params(ui: &mut egui::Ui, app: &mut App) {
                 "Kurtosis, Crest-Faktor, K(t)-Kennwert und die stärksten Spektrallinien",
                 "Kurtosis, crest factor, K(t) metric and the strongest spectral lines"
             ),
-        ) && let Some(s) = primary(app)
-        {
-            app.analyze(tr!("Schwingungsdiagnose", "Vibration diagnostics"), move || {
+        ) {
+            app.analyze_primary(tr!("Schwingungsdiagnose", "Vibration diagnostics"), vec![], |s| {
                 Ok(vec![vibration::diagnostics(&s)])
             });
         }
@@ -67,9 +65,7 @@ pub fn params(ui: &mut egui::Ui, app: &mut App) {
             ),
         ) {
             let (f1, f2) = (app.state.p.f_low, app.state.p.f_high);
-            if let Some(s) = primary(app) {
-                app.analyze("Integration", move || Ok(vec![integration_analysis(&s, f1, f2)?]));
-            }
+            app.analyze_primary("Integration", vec![band(f1, f2)], move |s| Ok(vec![integration_analysis(&s, f1, f2)?]));
         }
         if run_tip(
             ui,
@@ -114,8 +110,17 @@ pub fn params(ui: &mut egui::Ui, app: &mut App) {
             });
             if bearing.is_some() && shaft.is_none() {
                 super::log_err(app, anyhow::anyhow!(tr!("Für Lagerfrequenzen bitte die Wellendrehzahl angeben", "Enter the shaft speed to calculate bearing frequencies")));
-            } else if let Some(s) = primary(app) {
-                app.analyze(tr!("Hüllkurve", "Envelope"), move || Ok(vec![vibration::envelope_spectrum(&s, band, shaft, bearing)?]));
+            } else {
+                let mut settings = vec![parameter(tr!("Wellendrehzahl", "Shaft speed"), shaft.map_or(0.0, |hz| hz * 60.0), "1/min")];
+                if let Some(bearing) = bearing {
+                    settings.extend([
+                        parameter(tr!("Wälzkörper", "Rolling elements"), bearing.rolling_elements, ""),
+                        parameter(tr!("Ø Wälzkörper", "Rolling element diameter"), bearing.ball_diameter, "mm"),
+                        parameter(tr!("Ø Teilkreis", "Pitch diameter"), bearing.pitch_diameter, "mm"),
+                        parameter(tr!("Druckwinkel", "Contact angle"), bearing.contact_angle_deg, "°"),
+                    ]);
+                }
+                app.analyze_primary(tr!("Hüllkurve", "Envelope"), settings, move |s| Ok(vec![vibration::envelope_spectrum(&s, band, shaft, bearing)?]));
             }
         }
     });
@@ -126,7 +131,7 @@ pub fn params(ui: &mut egui::Ui, app: &mut App) {
         if app.state.p.order_use_tacho {
             num(ui, tr!("Impulse/U", "Pulses/rev"), &mut app.state.p.pulses_per_rev, 0.01..=10_000.0, 1.0, "");
         } else {
-            ui.weak(tr_fmt!("konstant {} 1/min", "constant {} rpm", crate::report::fmt_num(app.state.p.shaft_rpm)));
+            ui.weak(tr_fmt!("konstant {} 1/min", "constant {} rpm", fmt_num(app.state.p.shaft_rpm)));
         }
         if run_tip(
             ui,
@@ -136,7 +141,7 @@ pub fn params(ui: &mut egui::Ui, app: &mut App) {
                 "Amplitude versus multiples of the rotational frequency.\nWith a tachometer: angle resampling with anti-aliasing and an order map when speed varies sufficiently.",
             ),
         ) {
-            order_action(app);
+            run_order_analysis(app);
         }
     });
     ui.horizontal_wrapped(|ui| {
@@ -166,9 +171,11 @@ pub fn params(ui: &mut egui::Ui, app: &mut App) {
             ),
         ) {
             let (w, h) = (app.state.p.weighting, app.state.p.exposure_h);
-            if let Some(s) = primary(app) {
-                app.analyze("ISO 2631-1", move || Ok(vec![norms::iso_2631(&s, w, h)?]));
-            }
+            let settings = vec![
+                parameter(tr!("Bewertung", "Weighting"), w.name(), ""),
+                parameter(tr!("Exposition", "Exposure"), h, tr!("h/Tag", "h/day")),
+            ];
+            app.analyze_primary("ISO 2631-1", settings, move |s| Ok(vec![norms::iso_2631(&s, w, h)?]));
         }
         ui.separator();
         section(ui, "DIN EN 60068");
@@ -182,67 +189,68 @@ pub fn params(ui: &mut egui::Ui, app: &mut App) {
             ),
         ) {
             let l = app.state.p.din_limit_g;
-            if let Some(s) = primary(app) {
-                app.analyze("DIN EN 60068", move || Ok(vec![norms::din_en_60068(&s, (l > 0.0).then_some(l))]));
-            }
+            let settings = vec![parameter(tr!("Grenzwert", "Limit"), l, "g")];
+            app.analyze_primary("DIN EN 60068", settings, move |s| Ok(vec![norms::din_en_60068(&s, (l > 0.0).then_some(l))]));
         }
     });
 }
 
+fn band(from: f64, to: f64) -> Parameter {
+    parameter("Band", format!("{}–{}", fmt_num(from), fmt_num(to)), "Hz")
+}
+
 fn velocity_channel(app: &mut App) {
     let Some(data) = app.state.active_data() else { return };
-    let revision = data.revision.clone();
-    let source_index = app.state.primary;
-    let Some(source) = data.ds.channels.get(source_index) else { return };
-    let source_name = source.name.clone();
-    let source_grid = match source.x {
-        XAxis::Uniform { dx, x0 } => Some((dx, x0, source.len())),
-        XAxis::Explicit(_) => None,
+    let index = app.state.primary;
+    let Some(name) = data.ds.channels.get(index).map(|channel| channel.name.clone()) else {
+        return;
     };
-    let mut metadata = source.metadata.for_derived_channel(true);
-    metadata.trigger_time = metadata.trigger_time.or_else(|| data.ds.trigger_time.clone());
-    let dataset = data.ds.clone();
+    let file_trigger = data.ds.trigger_time.clone();
     let (f1, f2) = (app.state.p.f_low, app.state.p.f_high);
-    let Some(s) = primary(app) else { return };
-    metadata.derivation = Some(crate::data::Derivation::new(
-        vec![source_name],
-        crate::data::DerivationOperation::Velocity {
-            lower_hz: f1,
-            upper_hz: f2,
-            sample_rate_hz: s.fs,
+    app.derive_channel(
+        tr_fmt!("Geschwindigkeit aus {name}", "Velocity from {name}"),
+        vec![band(f1, f2)],
+        move |input| {
+            let source = input.recorded(index)?;
+            let s = input.signal(index)?;
+            let mut metadata = source.metadata.for_derived_channel(true);
+            metadata.trigger_time = metadata.trigger_time.or(file_trigger);
+            metadata.derivation = Some(crate::data::Derivation::new(
+                vec![source.name.clone()],
+                crate::data::DerivationOperation::Velocity {
+                    lower_hz: f1,
+                    upper_hz: f2,
+                    sample_rate_hz: s.fs,
+                },
+            ));
+            // Signal preparation can trim missing endpoints or replace an overridden
+            // sample grid. Original segment indexes then no longer address this output.
+            let same_grid = matches!(source.x, XAxis::Uniform { dx, x0 } if dx == 1.0 / s.fs && x0 == s.t0 && source.len() == s.values.len());
+            if !same_grid {
+                metadata.segments.clear();
+            }
+            let mut v = norms::velocity_mm_s(&s, f1, f2)?;
+            restore_velocity_gaps(&source.values, &mut v);
+            let channel = Channel {
+                name: format!("{} v", s.name),
+                unit: "mm/s".into(),
+                comment: tr_fmt!(
+                    "berechnet: Schwinggeschwindigkeit aus „{}“, Band {}–{} Hz",
+                    "calculated: vibration velocity from “{}”, band {}–{} Hz",
+                    s.name,
+                    fmt_num(f1),
+                    fmt_num(f2)
+                ),
+                values: v,
+                x: XAxis::Uniform { dx: 1.0 / s.fs, x0: s.t0 },
+                x_is_time: true,
+                x_unit: "s".into(),
+                source_x_unit: "s".into(),
+                metadata,
+            };
+            Ok((channel, None))
         },
-    ));
-    // Signal preparation can trim missing endpoints or replace an overridden
-    // sample grid. Original segment indexes then no longer address this output.
-    if source_grid.is_none_or(|(dx, x0, len)| dx != 1.0 / s.fs || x0 != s.t0 || len != s.values.len()) {
-        metadata.segments.clear();
-    }
-    app.spawn_analysis(tr_fmt!("Geschwindigkeit aus {}", "Velocity from {}", s.name), move || {
-        let mut v = norms::velocity_mm_s(&s, f1, f2)?;
-        restore_velocity_gaps(&dataset.channels[source_index].values, &mut v);
-        let channel = Channel {
-            name: format!("{} v", s.name),
-            unit: "mm/s".into(),
-            comment: tr_fmt!(
-                "berechnet: Schwinggeschwindigkeit aus „{}“, Band {}–{} Hz",
-                "calculated: vibration velocity from “{}”, band {}–{} Hz",
-                s.name,
-                crate::report::fmt_num(f1),
-                crate::report::fmt_num(f2)
-            ),
-            values: v,
-            x: XAxis::Uniform { dx: 1.0 / s.fs, x0: s.t0 },
-            x_is_time: true,
-            x_unit: "s".into(),
-            source_x_unit: "s".into(),
-            metadata,
-        };
-        Ok(Output::NewChannel {
-            revision,
-            channel: Box::new(channel),
-            result: None,
-        })
-    });
+    );
 }
 
 fn restore_velocity_gaps(source: &[f64], velocity: &mut [f64]) {
@@ -256,21 +264,21 @@ fn restore_velocity_gaps(source: &[f64], velocity: &mut [f64]) {
     }
 }
 
-fn order_action(app: &mut App) {
+pub(in crate::gui) fn run_order_analysis(app: &mut App) {
     let max_order = app.state.p.order_max;
+    let mut settings = vec![parameter(tr!("bis Ordnung", "Maximum order"), max_order, "")];
     if app.state.p.order_use_tacho {
         let ppr = app.state.p.pulses_per_rev;
-        let Some((sig, tacho)) = aligned_pair(app) else { return };
-        app.analyze(tr!("Ordnungsanalyse", "Order analysis"), move || {
-            Ok(vec![vibration::order_analysis(
-                &sig,
-                SpeedSource::Tacho {
-                    values: &tacho.values,
-                    pulses_per_rev: ppr,
-                    level: None,
-                },
-                max_order,
-            )?])
+        let Some((signal, tacho)) = channel_pair(app) else { return };
+        settings.push(parameter(tr!("Impulse/U", "Pulses/rev"), ppr, ""));
+        app.analyze(tr!("Ordnungsanalyse", "Order analysis"), &[signal, tacho], settings, move |input| {
+            let (signal, tacho) = input.aligned_pair(signal, tacho)?;
+            let speed = SpeedSource::Tacho {
+                values: &tacho.values,
+                pulses_per_rev: ppr,
+                level: None,
+            };
+            Ok(vec![vibration::order_analysis(&signal, speed, max_order)?])
         });
     } else {
         let rpm = app.state.p.shaft_rpm;
@@ -284,11 +292,10 @@ fn order_action(app: &mut App) {
             );
             return;
         }
-        if let Some(s) = primary(app) {
-            app.analyze(tr!("Ordnungsanalyse", "Order analysis"), move || {
-                Ok(vec![vibration::order_analysis(&s, SpeedSource::Constant(rpm), max_order)?])
-            });
-        }
+        settings.push(parameter(tr!("Wellendrehzahl", "Shaft speed"), rpm, "1/min"));
+        app.analyze_primary(tr!("Ordnungsanalyse", "Order analysis"), settings, move |s| {
+            Ok(vec![vibration::order_analysis(&s, SpeedSource::Constant(rpm), max_order)?])
+        });
     }
 }
 
