@@ -25,7 +25,15 @@ const BOLD: [u16; 95] = [
 /// Ersetzt Zeichen außerhalb von Windows-1252 durch lesbare Umschreibungen.
 pub fn sanitize(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
-    for c in s.chars() {
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        // CRLF ist ein Zeilenumbruch, ein einzelnes CR ebenso
+        if c == '\r' {
+            if chars.peek() != Some(&'\n') {
+                o.push('\n');
+            }
+            continue;
+        }
         let rep: Option<&str> = match c {
             '≤' => Some("<="),
             '≥' => Some(">="),
@@ -150,6 +158,8 @@ pub fn text_width(s: &str, size: f64, bold: bool) -> f64 {
 
 /// Zeilenumbruch an Leerzeichen; überlange Wörter werden hart getrennt.
 pub fn wrap(s: &str, size: f64, bold: bool, max_w: f64) -> Vec<String> {
+    // Rundungsfehler der Spaltenbreite dürfen keinen Umbruch auslösen
+    let max_w = max_w + 1e-6;
     let mut lines = Vec::new();
     for para in s.split('\n') {
         let mut line = String::new();
