@@ -41,7 +41,7 @@ pub fn params(ui: &mut egui::Ui, app: &mut App) {
                 "Similarity versus time lag. Estimates the delay between two channels and the phase difference at the dominant frequency.",
             ),
         ) {
-            cross_action(app);
+            run_cross_correlation(app);
         }
         if run_tip(
             ui,
@@ -110,7 +110,7 @@ fn matrix_action(app: &mut App) {
     });
 }
 
-fn cross_action(app: &mut App) {
+pub(in crate::gui) fn run_cross_correlation(app: &mut App) {
     let Some((a, b)) = channel_pair(app) else { return };
     app.analyze(tr!("Kreuzkorrelation", "Cross-correlation"), &[a, b], vec![], move |input| {
         let (first, second) = (&input.recorded(a)?.name, &input.recorded(b)?.name);

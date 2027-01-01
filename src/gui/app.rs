@@ -996,6 +996,45 @@ mod tests {
     }
 
     #[test]
+    fn manual_sample_rate_reaches_resampling_correlation_and_order_tracking() {
+        let mut app = app_with_wrong_file_rate();
+        app.state.p.resample_rate_hz = 5000.0;
+        tabs::run_resampling(&mut app);
+        app.finish_jobs();
+        let resampled = app.state.files[0].ds.channels.last().unwrap();
+        assert_eq!(resampled.len(), 10_000);
+
+        // Zeitversatz zweier gleicher Impulse: 50 Werte sind bei 10 kHz 5 ms.
+        let pulse = |at: usize| (0..2000).map(|i| f64::from(u8::from((at..at + 20).contains(&i)))).collect();
+        open(
+            &mut app,
+            "impuls.raw",
+            vec![channel("links", "g", 1000.0, pulse(500)), channel("rechts", "g", 1000.0, pulse(550))],
+        );
+        app.state.fs_override_on = true;
+        app.state.fs_override = 10_000.0;
+        tabs::run_cross_correlation(&mut app);
+        app.finish_jobs();
+        assert!(app.state.analysis_error.is_none());
+        assert!((value(&app, 0, "Zeitversatz").abs() - 0.005).abs() < 1e-6, "{}", text(&app));
+
+        // 50-Hz-Schwingung bei 25 Umdrehungen je Sekunde ist 2. Ordnung.
+        let tacho = (0..20_000).map(|i| if i % 400 < 40 { 5.0 } else { 0.0 }).collect();
+        open(
+            &mut app,
+            "welle.raw",
+            vec![channel("a", "g", 1000.0, sine(50.0, 10_000.0, 1.0, 0.0)), channel("Tacho", "V", 1000.0, tacho)],
+        );
+        app.state.fs_override_on = true;
+        app.state.fs_override = 10_000.0;
+        app.state.p.order_use_tacho = true;
+        tabs::run_order_analysis(&mut app);
+        app.finish_jobs();
+        assert!(app.state.analysis_error.is_none(), "{:?}", app.state.analysis_error);
+        assert!(text(&app).contains("1500"), "{}", text(&app));
+    }
+
+    #[test]
     fn pulse_result_states_window_and_baseline_and_a_new_file_starts_without_them() {
         let mut app = App::for_test();
         open(&mut app, "a.raw", vec![channel("I", "A", 1000.0, vec![0.0, 1.0, 0.0])]);

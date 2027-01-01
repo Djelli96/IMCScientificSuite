@@ -14,7 +14,7 @@ mod vibration;
 use eframe::egui::{self, RichText};
 pub(super) use electrical::{run_curve, run_pulse};
 #[cfg(test)]
-pub(super) use {electrical::run_power, mechanics::run_calculator};
+pub(super) use {correlation::run_cross_correlation, electrical::run_power, filter::run_resampling, mechanics::run_calculator, vibration::run_order_analysis};
 
 use super::app::App;
 use super::number;

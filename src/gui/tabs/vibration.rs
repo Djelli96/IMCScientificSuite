@@ -141,7 +141,7 @@ pub fn params(ui: &mut egui::Ui, app: &mut App) {
                 "Amplitude versus multiples of the rotational frequency.\nWith a tachometer: angle resampling with anti-aliasing and an order map when speed varies sufficiently.",
             ),
         ) {
-            order_action(app);
+            run_order_analysis(app);
         }
     });
     ui.horizontal_wrapped(|ui| {
@@ -264,7 +264,7 @@ fn restore_velocity_gaps(source: &[f64], velocity: &mut [f64]) {
     }
 }
 
-fn order_action(app: &mut App) {
+pub(in crate::gui) fn run_order_analysis(app: &mut App) {
     let max_order = app.state.p.order_max;
     let mut settings = vec![parameter(tr!("bis Ordnung", "Maximum order"), max_order, "")];
     if app.state.p.order_use_tacho {

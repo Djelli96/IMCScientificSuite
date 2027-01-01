@@ -251,7 +251,7 @@ pub fn params(ui: &mut egui::Ui, app: &mut App) {
                 "The primary channel remains unchanged. Regular acquisition blocks are filtered separately when downsampling. An interval limit of 0 uses documented segment boundaries and missing values only."
             ),
         ) {
-            resampling_action(app);
+            run_resampling(app);
         }
     });
     ui.horizontal_wrapped(|ui| {
@@ -375,7 +375,7 @@ fn filter_action(app: &mut App) {
     });
 }
 
-fn resampling_action(app: &mut App) {
+pub(in crate::gui) fn run_resampling(app: &mut App) {
     let mut primary = app.state.primary;
     let mut secondary = None;
     if app.state.p.resample_to_reference {
