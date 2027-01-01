@@ -3,6 +3,8 @@
 use crate::dsp::special::{percentile_sorted, sorted_copy, t_ppf};
 use crate::report::{AnalysisOutput, BoxStats, PlotSpec, Series, SeriesStyle, Table, Value, fmt_num};
 
+use crate::data::Channel;
+
 use super::Signal;
 
 #[derive(Clone, Debug, Default)]
@@ -145,23 +147,37 @@ impl Stats {
     }
 }
 
-/// Statistik mehrerer Kanäle: Tabelle „Kennwert × Kanal“ (passt auch bei vielen
-/// Kennwerten auf eine Seite) und Boxplot.
+/// Statistik mehrerer vorbereiteter Signale. [`Signal::from_channel`] schließt Messlücken
+/// durch Interpolation; diese Werte zählen hier mit, worauf ein Hinweis aufmerksam macht.
+/// Für Kanäle mit Lücken [`channel_statistics_table`] verwenden.
 pub fn statistics_table(signals: &[Signal]) -> AnalysisOutput {
+    let items: Vec<_> = signals.iter().map(|s| (s.name.as_str(), s.unit.as_str(), s.values.as_slice())).collect();
+    let mut out = table_of(&items);
+    out.summary.extend(signals.iter().filter(|s| s.processing.is_some()).map(Signal::label));
+    out
+}
+
+/// Statistik mehrerer Kanäle nur aus den tatsächlich aufgezeichneten Werten. Fehlwerte
+/// werden weder interpoliert noch mitgezählt, sondern als eigene Zeile ausgewiesen.
+pub fn channel_statistics_table(channels: &[&Channel]) -> AnalysisOutput {
+    let items: Vec<_> = channels.iter().map(|c| (c.name.as_str(), c.unit.as_str(), c.values.as_slice())).collect();
+    table_of(&items)
+}
+
+/// Tabelle „Kennwert × Kanal“ (passt auch bei vielen Kennwerten auf eine Seite) und Boxplot.
+fn table_of(signals: &[(&str, &str, &[f64])]) -> AnalysisOutput {
     let mut out = AnalysisOutput::new(
         tr!("Statistik", "Statistics"),
         tr!("Statistische Kennwerte", "Summary statistics"),
         tr!("alle Kanäle", "All channels"),
     );
-    let stats: Vec<Stats> = signals.iter().map(|s| describe(&s.values, 0.95)).collect();
+    let stats: Vec<Stats> = signals.iter().map(|(_, _, values)| describe(values, 0.95)).collect();
     let mut headers = vec![tr!("Kennwert", "Metric").to_string()];
-    headers.extend(signals.iter().map(|s| {
-        if s.unit.is_empty() {
-            s.name.clone()
-        } else {
-            format!("{} [{}]", s.name, s.unit)
-        }
-    }));
+    headers.extend(
+        signals
+            .iter()
+            .map(|(name, unit, _)| if unit.is_empty() { name.to_string() } else { format!("{name} [{unit}]") }),
+    );
     let mut t = Table {
         title: tr!("Statistik je Kanal", "Statistics by channel").into(),
         headers,
@@ -176,13 +192,18 @@ pub fn statistics_table(signals: &[Signal]) -> AnalysisOutput {
                 row.push(if ri == 0 { Value::Int(v as i64) } else { Value::Num(v) });
             }
             t.rows.push(row);
+            if ri == 0 {
+                let missing = signals.iter().zip(&stats).map(|((_, _, values), st)| Value::from(values.len() - st.n));
+                t.rows
+                    .push(std::iter::once(tr!("Fehlende Werte", "Missing samples").into()).chain(missing).collect());
+            }
         }
     }
     out.tables.push(t);
     let items = signals
         .iter()
         .zip(&stats)
-        .map(|(s, st)| (s.name.clone(), st.box_stats(&sorted_copy(&s.values))))
+        .map(|((name, _, values), st)| (name.to_string(), st.box_stats(&sorted_copy(values))))
         .collect();
     out.plots.push(PlotSpec::Boxes {
         title: tr!("Boxplot je Kanal", "Box plot by channel").into(),
@@ -249,6 +270,33 @@ pub fn distribution(sig: &Signal, bins: usize) -> AnalysisOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn channel_statistics_count_recorded_samples_only_and_report_missing_ones() {
+        let mut values = vec![f64::NAN; 100];
+        values[0] = 0.0;
+        values[99] = 10.0;
+        let channel = Channel {
+            name: "x".into(),
+            unit: "V".into(),
+            comment: String::new(),
+            values,
+            x: crate::data::XAxis::Uniform { dx: 1.0, x0: 0.0 },
+            x_is_time: true,
+            x_unit: "s".into(),
+            source_x_unit: "s".into(),
+            metadata: Default::default(),
+        };
+        let rows = &channel_statistics_table(&[&channel]).tables[0].rows;
+        assert_eq!(rows[0][1], Value::Int(2));
+        assert_eq!(rows[1][1], Value::Int(98));
+        // Two samples 0 and 10: standard deviation 7.07, not the 2.93 of an interpolated ramp
+        let Value::Num(std) = rows[8][1] else { panic!("expected a number") };
+        assert!((std - 50f64.sqrt()).abs() < 1e-12, "{std}");
+        // The prepared signal contains interpolated values, and the output says so.
+        let signal = Signal::from_channel(&channel, None).unwrap();
+        assert!(statistics_table(&[signal]).summary[0].contains("98"));
+    }
 
     #[test]
     fn confidence_interval_labels_use_configured_percent() {
