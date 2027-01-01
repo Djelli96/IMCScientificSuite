@@ -1129,6 +1129,45 @@ mod tests {
     }
 
     #[test]
+    fn warnings_and_errors_are_visible_without_opening_the_log() {
+        let visible_text = |app: &mut App| {
+            let ctx = app.ctx.clone();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| tabs::show(ui, app));
+            output.textures_delta.clear();
+            let texts = output.shapes.iter().filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_string()),
+                _ => None,
+            });
+            texts.collect::<Vec<_>>().join("\n")
+        };
+        let mut app = App::for_test();
+        open(&mut app, "a.raw", vec![channel("I", "A", 1000.0, vec![0.0, 1.0, 0.0])]);
+        assert!(!visible_text(&mut app).contains("Importwarnung"));
+        for number in 0..5 {
+            Arc::make_mut(&mut app.state.files[0].ds).warn_import(format!("Rohwerte ohne Skalierung {number}"));
+        }
+        let text = visible_text(&mut app);
+        assert!(
+            text.contains("5 Importwarnungen") && text.contains("Skalierung 0") && text.contains("2 weitere"),
+            "{text}"
+        );
+
+        tabs::run_pulse(&mut app);
+        app.finish_jobs();
+        app.state.tab = Tab::Electrical;
+        app.state.fail_analysis("Test: zu kurz".into());
+        let text = visible_text(&mut app);
+        assert!(
+            text.contains("Auswertung fehlgeschlagen") && text.contains("Test: zu kurz") && text.contains("Stromstoß / Impuls"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn closing_asks_while_the_report_is_not_exported() {
         let close = |app: &mut App| {
             let ctx = app.ctx.clone();
