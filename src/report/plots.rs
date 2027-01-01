@@ -22,10 +22,10 @@ const PALETTE: [RGBColor; 8] = [
     RGBColor(224, 123, 0),
     RGBColor(0, 128, 88),
     RGBColor(214, 93, 177),
-    RGBColor(181, 137, 0),
     RGBColor(122, 79, 192),
-    RGBColor(23, 162, 184),
     RGBColor(125, 143, 0),
+    RGBColor(23, 162, 184),
+    RGBColor(138, 75, 0),
 ];
 /// Grenzwertlinien
 const LIMIT: RGBColor = RGBColor(200, 30, 30);
@@ -321,7 +321,9 @@ fn wrap_label(s: &str, max_w: u32, size: u32, max_lines: usize) -> (Vec<String>,
             lines.push(line.trim().to_string());
         }
         if text_width(part.trim_end(), size) > max_w {
-            lines.push(shorten(part.trim(), max_w, size));
+            // Ein einzelnes zu langes Wort: mit dem ganzen Rest kürzen, nichts weglassen
+            let tail: String = std::iter::once(part).chain(rest).collect();
+            lines.push(shorten(tail.trim(), max_w, size));
             return (lines, false);
         }
         line = part.to_string();
@@ -371,7 +373,7 @@ fn header<'a>(root: &Area<'a>, title: &str, legend: &[LegendEntry]) -> Result<Ar
         let (row_h, left, gap) = (size as i32 * 4 / 3, 24, 22);
         let max_rows = (h as i32 / 5 / row_h).max(1);
         let names: Vec<String> = legend.iter().map(|l| l.name.clone()).collect();
-        let names = shorten_all(&names, w / 2 - 70, size);
+        let names = shorten_all(&names, w / 2 - 75, size);
         let widths: Vec<i32> = names.iter().map(|n| 30 + text_width(n, size) as i32 + gap).collect();
         y += 4;
         let (mut x, mut row) = (left, 1);
@@ -621,7 +623,8 @@ fn draw_xy(
                 draw_line(root, pixels, color, (left, right), (top, bottom))?;
             }
             SeriesStyle::Points => {
-                if pts.len() == 1 && pts[0].0.is_finite() && pts[0].1.is_finite() {
+                // Einzelpunkte benennt die Legende; direkt nur, wenn sie nicht alle fassen kann
+                if (series.len() == 1 || series.len() > PALETTE.len()) && pts.len() == 1 && pts[0].0.is_finite() && pts[0].1.is_finite() {
                     let hp = if pts[0].0 > (x0 + x1) / 2.0 { HPos::Right } else { HPos::Left };
                     let vp = if pts[0].1 > (y0 + y1) / 2.0 { VPos::Top } else { VPos::Bottom };
                     chart
@@ -1043,8 +1046,10 @@ mod tests {
         let short = shorten_all(&names, 200, 14);
         assert!(short.iter().all(|s| text_width(s, 14) <= 200), "{short:?}");
         assert_eq!(short.iter().collect::<std::collections::HashSet<_>>().len(), 8, "{short:?}");
-        let (lines, complete) = wrap_label("Beschleunigung_Lager_1", 110, 18, 3);
+        let (lines, complete) = wrap_label("Beschleunigung_Lager_1", text_width("Beschleunigung_", 18) + 2, 18, 3);
         assert!(complete && lines.len() == 2, "{lines:?}");
+        let (lines, complete) = wrap_label("Beschleunigung_Lager_1", 60, 18, 3);
+        assert!(!complete && lines.concat().ends_with('1'), "{lines:?}");
     }
 
     #[test]

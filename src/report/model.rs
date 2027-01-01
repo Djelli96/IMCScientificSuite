@@ -221,11 +221,15 @@ impl Table {
     }
 
     /// Alle Zellen als Text. Zeitwerte bleiben auch bei großem Zeitursprung
-    /// unterscheidbar; in Kennwerttabellen sehen verschiedene Werte gleicher Einheit
-    /// (Messwert und Grenzwert) nie gleich aus.
+    /// unterscheidbar; in Kennwerttabellen mit Grenzwert sehen Messwert und Grenzwert
+    /// nie gleich aus, wenn sie verschieden sind.
     pub fn display_rows(&self) -> Vec<Vec<String>> {
         let mut cells: Vec<Vec<String>> = self.rows.iter().map(|r| r.iter().map(Value::display).collect()).collect();
         let key_values = self.headers.len() == 3;
+        let has_limit = self.rows.iter().any(|r| {
+            let label = r.first().map(Value::display).unwrap_or_default().to_lowercase();
+            ["grenzwert", "limit", "threshold"].iter().any(|word| label.contains(word))
+        });
         // (Zeile, Spalte, Wert) je Einheit
         let mut times: Vec<(usize, usize, f64)> = Vec::new();
         let mut units: Vec<(&str, Vec<(usize, usize, f64)>)> = Vec::new();
@@ -241,7 +245,7 @@ impl Table {
                 }
                 if self.headers.get(c).is_some_and(|h| h.trim_end().ends_with("[s]")) || (c == 1 && unit == "s") {
                     times.push((i, c, v));
-                } else if c == 1 && !unit.is_empty() {
+                } else if has_limit && c == 1 && !unit.is_empty() {
                     match units.iter_mut().find(|g| g.0 == unit) {
                         Some(g) => g.1.push((i, c, v)),
                         None => units.push((unit, vec![(i, c, v)])),
@@ -507,6 +511,9 @@ mod tests {
         );
         let rows = t.display_rows();
         assert_eq!([&rows[0][1], &rows[1][1], &rows[2][1]], ["12,00004", "3,5", "12"]);
+        // Ohne Grenzwert bleibt es bei sechs Stellen
+        let t = Table::key_values("", vec![("RMS", 230.1032003.into(), "V"), ("Wechselanteil", 230.1032001.into(), "V")]);
+        assert_eq!(t.display_rows()[0][1], "230,103");
     }
 
     #[test]

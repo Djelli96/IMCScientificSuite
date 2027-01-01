@@ -109,7 +109,8 @@ fn legend_sits_above_the_data_and_colours_differ_from_limit_lines() {
         .filter(|row| (1050..1130).any(|c| rgb[((row * WIDTH + c) * 3) as usize..][..3] == BLUE))
         .collect();
     assert!(column.len() > 400, "{}", column.len());
-    assert!(column.windows(2).all(|w| w[1] == w[0] + 1));
+    // (die zweite Kurve kreuzt sie knapp über der Grundlinie)
+    assert!(column.windows(2).all(|w| w[1] - w[0] <= 5));
     assert!(bounds(&rgb, ORANGE, 100).is_some());
 
     // Vier Reihen müssen vier klar verschiedene Farben haben, keine davon rot wie die Grenzlinien.

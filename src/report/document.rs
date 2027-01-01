@@ -165,7 +165,11 @@ pub fn split_columns(t: &Table, max: usize) -> Vec<Table> {
             let end = (start + max - 1).min(n);
             let columns: Vec<usize> = std::iter::once(0).chain(start..end).collect();
             Table {
-                title: tr_fmt!("{} (Spalten {}–{})", "{} (columns {}–{})", t.title, start + 1, end),
+                title: if end == start + 1 {
+                    tr_fmt!("{} (Spalte {end})", "{} (column {end})", t.title)
+                } else {
+                    tr_fmt!("{} (Spalten {}–{})", "{} (columns {}–{})", t.title, start + 1, end)
+                },
                 headers: columns.iter().map(|&i| t.headers[i].clone()).collect(),
                 rows: t
                     .rows
