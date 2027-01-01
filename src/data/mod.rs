@@ -273,6 +273,10 @@ pub(crate) fn trigger_time_offset(a: &Channel, b: &Channel) -> anyhow::Result<f6
 
 /// Bringt zwei Kanäle auf das gemeinsame äquidistante Zeitraster über den überlappenden Zeitbereich.
 ///
+/// Bei unterschiedlichen Abtastraten gilt das feinere Raster; den schnellen Kanal auf das
+/// gröbere auszudünnen, würde seine hohen Frequenzen als falsche tiefe zurückfalten.
+/// Aufnahmelücken im gemeinsamen Zeitbereich werden abgelehnt statt überbrückt.
+///
 /// Rückgabe: `(werte_a, werte_b, abtastrate)`.
 pub fn align_pair(a: &Channel, b: &Channel) -> anyhow::Result<(Vec<f64>, Vec<f64>, f64)> {
     let (a, b, fs, _) = align_pair_with_time(a, b)?;
@@ -324,11 +328,19 @@ pub(crate) fn align_pair_with_time(a: &Channel, b: &Channel) -> anyhow::Result<(
         return Err(overlap_error());
     }
 
-    let origin = a.x_at(0);
-    let dx = match a.x {
+    ensure_no_gap(a, 0.0, overlap_start, overlap_end)?;
+    ensure_no_gap(b, b_offset, overlap_start, overlap_end)?;
+
+    let step = |ch: &Channel| match ch.x {
         XAxis::Uniform { dx, .. } => dx,
         // Gleiche Dauer und Stichprobenzahl wie die ursprüngliche unregelmäßige Achse.
-        XAxis::Explicit(_) => a.duration() / (a.len() - 1) as f64,
+        XAxis::Explicit(_) => ch.duration() / (ch.len() - 1) as f64,
+    };
+    let (step_a, step_b) = (step(a), step(b));
+    let (origin, dx, grid_len) = if step_b < step_a * 0.999 {
+        (b.x_at(0) + b_offset, step_b, b.len())
+    } else {
+        (a.x_at(0), step_a, a.len())
     };
     anyhow::ensure!(
         dx.is_finite() && dx > 0.0 && dx.recip().is_finite(),
@@ -336,7 +348,7 @@ pub(crate) fn align_pair_with_time(a: &Channel, b: &Channel) -> anyhow::Result<(
         tr_fmt!("Kanal '{}' hat keine gültige Abtastung", "Channel '{}' has no valid sample rate", a.name)
     );
     let start = (((overlap_start - origin) / dx) - 1e-6).ceil() as usize;
-    let end = ((((overlap_end - origin) / dx) + 1e-6).floor() as usize).min(a.len() - 1);
+    let end = ((((overlap_end - origin) / dx) + 1e-6).floor() as usize).min(grid_len - 1);
     if start >= end {
         return Err(overlap_error());
     }
@@ -350,6 +362,53 @@ pub(crate) fn align_pair_with_time(a: &Channel, b: &Channel) -> anyhow::Result<(
         vb.push(interpolate_at(&points_b, &mut ib, t));
     }
     Ok((va, vb, dx.recip(), origin + start as f64 * dx))
+}
+
+/// Lehnt dokumentierte Aufnahmepausen und große undokumentierte Zeitsprünge ab, die in
+/// `[start, end]` (Uhr des ersten Kanals) liegen. Einzelne Fehlwerte und leicht
+/// unregelmäßige Zeitachsen dürfen weiterhin interpoliert werden.
+fn ensure_no_gap(channel: &Channel, offset: f64, start: f64, end: f64) -> anyhow::Result<()> {
+    const DOCUMENTED: f64 = 1.5;
+    const UNDOCUMENTED: f64 = 5.0;
+    let Some(step) = channel.dx() else { return Ok(()) };
+    let mut boundary = vec![false; channel.len()];
+    for segment in &channel.metadata.segments {
+        for index in [segment.start, segment.start.saturating_add(segment.len)] {
+            if let Some(flag) = boundary.get_mut(index) {
+                *flag = true;
+            }
+        }
+    }
+    // Ein neu abgetasteter Kanal hat ein lückenloses Raster mit Fehlwerten zwischen den
+    // Blöcken: Der Abstand zählt deshalb ab dem letzten gültigen Wert.
+    let mut last_valid = None;
+    let mut crossed = false;
+    for i in 0..channel.len() {
+        crossed |= boundary[i];
+        let t = channel.x_at(i) + offset;
+        let jump = i > 0 && t - (channel.x_at(i - 1) + offset) > UNDOCUMENTED * step;
+        if !channel.values[i].is_finite() {
+            if jump {
+                crossed = true;
+            }
+            continue;
+        }
+        if let Some(previous) = last_valid
+            && previous < end
+            && t > start
+            && (jump || (crossed && t - previous > DOCUMENTED * step))
+        {
+            anyhow::bail!(tr_fmt!(
+                "Kanal '{}': Aufnahmelücke von {} s im gemeinsamen Zeitbereich. Bitte zuerst die Aufnahmesegmente aufteilen und einzeln auswerten.",
+                "Channel '{}': acquisition gap of {} s in the common time span. Split the acquisition segments first and analyze them individually.",
+                channel.name,
+                crate::report::fmt_num(t - previous)
+            ));
+        }
+        last_valid = Some(t);
+        crossed = false;
+    }
+    Ok(())
 }
 
 fn interpolation_points(channel: &Channel) -> anyhow::Result<Vec<(f64, f64)>> {
