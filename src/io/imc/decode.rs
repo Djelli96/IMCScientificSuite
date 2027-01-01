@@ -13,14 +13,21 @@ pub struct DecodedComponent {
 }
 
 /// Compatibility wrapper for diagnostic callers.
-pub fn read_component_raw(buf: &[u8], file: &ImcFile, comp: &Component, warnings: &mut Vec<String>, channel: &str) -> Result<(Vec<f64>, NumberFormat)> {
-    let decoded = read_component(buf, file, comp, warnings, channel)?;
+pub fn read_component_raw(
+    buf: &[u8],
+    file: &ImcFile,
+    section: usize,
+    comp: &Component,
+    warnings: &mut Vec<String>,
+    channel: &str,
+) -> Result<(Vec<f64>, NumberFormat)> {
+    let decoded = read_component(buf, file, section, comp, warnings, channel)?;
     Ok((decoded.values, decoded.format))
 }
 
 /// A CP offset is relative to the oldest valid byte. Distance is a gap AFTER
 /// each group, not an absolute stride (including when it exceeds group length).
-pub fn read_component(buf: &[u8], file: &ImcFile, comp: &Component, warnings: &mut Vec<String>, channel: &str) -> Result<DecodedComponent> {
+pub fn read_component(buf: &[u8], file: &ImcFile, section: usize, comp: &Component, warnings: &mut Vec<String>, channel: &str) -> Result<DecodedComponent> {
     use crate::data::metadata::{ExactIntegers, Segment};
     let cp = comp.cp.context("missing CP key (numeric format)")?;
     let fmt = NumberFormat::from_code(cp.number_format)
@@ -30,7 +37,7 @@ pub fn read_component(buf: &[u8], file: &ImcFile, comp: &Component, warnings: &m
     } else {
         &file.buffers
     };
-    let matching: Vec<_> = buffers.iter().filter(|b| b.buffer_ref == cp.buffer_ref).collect();
+    let matching: Vec<_> = buffers.iter().filter(|b| b.section == section && b.buffer_ref == cp.buffer_ref).collect();
     ensure!(!matching.is_empty(), "channel '{channel}': no Cb buffer matches CP reference {}", cp.buffer_ref);
     ensure!(
         cp.offset >= 0 && cp.distance_bytes >= 0 && cp.subsequent_samples >= 1,
@@ -49,17 +56,16 @@ pub fn read_component(buf: &[u8], file: &ImcFile, comp: &Component, warnings: &m
         .checked_mul(elem_bytes)
         .context("CP group size overflow")?;
     let stride = group_bytes.checked_add(usize::try_from(cp.distance_bytes)?).context("CP stride overflow")?;
-    let little_endian = file.processor != 2;
     let mut out = Vec::new();
     let mut unsigned = Vec::new();
     let mut signed = Vec::new();
     let mut segments = Vec::new();
     for b in matching {
         ensure!(b.x0.is_finite() && b.add_time.is_finite(), "non-finite Cb start position or AddTime");
-        let block = find_sample_block(file, b.sample_key_index).with_context(|| format!("missing CS block {}", b.sample_key_index))?;
-        let available = buf
-            .get(block.data_offset..)
-            .and_then(|tail| tail.get(..block.data_len))
+        let block = find_sample_block(file, section, b.sample_key_index).with_context(|| format!("missing CS block {}", b.sample_key_index))?;
+        let little_endian = block.little_endian;
+        let available = file
+            .block_data(buf, &block)
             .and_then(|bytes| bytes.get(b.offset_in_cs..))
             .context("buffer offset outside CS block")?;
         let size = b.size.min(available.len());
@@ -79,6 +85,10 @@ pub fn read_component(buf: &[u8], file: &ImcFile, comp: &Component, warnings: &m
             std::borrow::Cow::Owned(region[off..].iter().chain(region[..off].iter()).copied().take(filled).collect())
         };
         let start = out.len();
+        let decoded = filled.saturating_sub(offset);
+        file.charge_decoded(buf.len(), decoded)?;
+        out.try_reserve((decoded / stride + 1).saturating_mul(group_bytes / elem_bytes).min(decoded / elem_bytes))
+            .context(tr!("Nicht genug Speicher für die Messwerte", "Not enough memory for the samples"))?;
         if let Some(data) = bytes.get(offset..) {
             for group in data.chunks(stride) {
                 let selected = &group[..group.len().min(group_bytes)];
@@ -132,8 +142,8 @@ pub fn read_component(buf: &[u8], file: &ImcFile, comp: &Component, warnings: &m
     })
 }
 
-fn find_sample_block(file: &ImcFile, index: i64) -> Option<SampleBlock> {
-    file.sample_blocks.iter().find(|s| s.index == index).copied()
+fn find_sample_block(file: &ImcFile, section: usize, index: i64) -> Option<SampleBlock> {
+    file.sample_blocks.iter().find(|s| s.section == section && s.index == index).copied()
 }
 
 pub(in crate::io) fn decode_value(b: &[u8], fmt: NumberFormat, le: bool) -> f64 {

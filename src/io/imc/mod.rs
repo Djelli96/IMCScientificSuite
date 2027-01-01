@@ -60,6 +60,30 @@ pub fn read_bytes(buf: &[u8]) -> Result<(Dataset, Vec<ChannelReport>)> {
         );
     }
 
+    if file.section > 0 {
+        ds.notes.push(tr_fmt!(
+            "{} aneinandergehängte IMC-Aufnahmen in einer Datei; Puffer und Gruppen werden je Aufnahme zugeordnet",
+            "{} concatenated IMC recordings in one file; buffers and groups are resolved per recording",
+            file.section + 1
+        ));
+    }
+    if file
+        .groups
+        .iter()
+        .flat_map(|g| g.components.iter().map(|c| c.trigger).chain([g.trigger]))
+        .flatten()
+        .any(|t| t.utc_offset_minutes.is_none())
+    {
+        // Deliberately no import warning: this applies to nearly every recording.
+        ds.notes.push(
+            tr!(
+                "Triggerzeit ohne Zeitzone (NT Version 1): Uhrzeit wie aufgezeichnet übernommen und als UTC gekennzeichnet",
+                "Trigger time has no time zone (NT version 1): clock time kept as recorded and labelled UTC"
+            )
+            .into(),
+        );
+    }
+
     ds.metadata = file.metadata.clone();
     for (gi, g) in file.groups.iter().enumerate() {
         let kind = g.cg.map(|v| v.field_type).unwrap_or(1);
@@ -137,7 +161,14 @@ fn build_channel(
     warnings: &mut Vec<String>,
 ) -> Result<(Channel, ChannelReport)> {
     use crate::data::metadata::{ChannelMetadata, ComplexComponent};
-    let decoded = decode::read_component(buf, file, ycomp, warnings, name)?;
+    anyhow::ensure!(
+        !g.has_events,
+        tr!(
+            "Ereigniskanal (Cv/CV) mit eigener Zeitbasis je Ereignis wird nicht unterstützt",
+            "event channel (Cv/CV) with a separate time base per event is not supported"
+        )
+    );
+    let decoded = decode::read_component(buf, file, g.section, ycomp, warnings, name)?;
     let fmt = decoded.format;
     let mut values = decoded.values;
     let mut metadata = ChannelMetadata {
@@ -171,7 +202,7 @@ fn build_channel(
     let unit = ycomp.cr.as_ref().map(|c| c.unit.trim().to_string()).unwrap_or_default();
     let kind = g.cg.map(|c| c.field_type).unwrap_or(1);
     if let Some(second) = complex {
-        let decoded = decode::read_component(buf, file, second, warnings, name)?;
+        let decoded = decode::read_component(buf, file, g.section, second, warnings, name)?;
         let mut second_values = decoded.values;
         decode::apply_scaling(&mut second_values, second.cr.as_ref(), decoded.format, warnings, name);
         anyhow::ensure!(second_values.len() == values.len(), "complex components have different sample counts");
@@ -184,8 +215,8 @@ fn build_channel(
         anyhow::bail!("complex field is missing its second component");
     }
     let first_add_time = metadata.segments.first().map(|b| b.add_time).unwrap_or(0.0);
-    metadata.trigger_time = ycomp.trigger.or(g.trigger).or(file.global_trigger).and_then(|t| trigger_utc(t, first_add_time));
-    if let Some(t) = ycomp.trigger.or(g.trigger).or(file.global_trigger) {
+    metadata.trigger_time = ycomp.trigger.or(g.trigger).and_then(|t| trigger_utc(t, first_add_time));
+    if let Some(t) = ycomp.trigger.or(g.trigger) {
         metadata.properties.insert("trigger_time_original".into(), t.to_string());
         if metadata.trigger_time.is_none() {
             warnings.push(tr_fmt!(
@@ -195,7 +226,7 @@ fn build_channel(
         }
     }
     let (x, x_is_time, x_unit, source_x_unit, dx_file) = if let Some(xc) = xcomp {
-        let decoded = decode::read_component(buf, file, xc, warnings, name)?;
+        let decoded = decode::read_component(buf, file, g.section, xc, warnings, name)?;
         let mut xv = decoded.values;
         decode::apply_scaling(&mut xv, xc.cr.as_ref(), decoded.format, warnings, name);
         let xu = xc.cr.as_ref().map(|c| c.unit.trim().to_string()).unwrap_or_default();
@@ -300,7 +331,9 @@ fn trigger_utc(t: TriggerTime, add_time: f64) -> Option<String> {
     if nanos < i64::MIN as f64 || nanos > i64::MAX as f64 {
         return None;
     }
+    // NT v2 stores local time plus its offset; v1 has no zone and stays as recorded.
     DateTime::<Utc>::from_naive_utc_and_offset(dt, Utc)
+        .checked_sub_signed(TimeDelta::try_minutes(t.utc_offset_minutes.unwrap_or(0))?)?
         .checked_add_signed(TimeDelta::nanoseconds(nanos.round() as i64))
         .map(|dt| dt.to_rfc3339_opts(SecondsFormat::AutoSi, true))
 }
