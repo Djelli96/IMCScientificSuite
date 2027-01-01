@@ -353,7 +353,7 @@ fn show_report(ui: &mut egui::Ui, report: &TestReport) {
     let source = report.source.display().to_string();
     ui.add(egui::Label::new(&source).truncate()).on_hover_text(&source);
     if let Some(reason) = &report.reason {
-        ui.label(reason);
+        ui.label(crate::acceptance_report::reason_label(reason));
     }
 
     for (index, channel) in report.channels.iter().enumerate() {
@@ -363,7 +363,7 @@ fn show_report(ui: &mut egui::Ui, report: &TestReport) {
             .default_open(true)
             .show(ui, |ui| {
                 if let Some(reason) = &channel.reason {
-                    ui.label(reason);
+                    ui.label(crate::acceptance_report::reason_label(reason));
                 }
                 if let Some(measured) = &channel.measured
                     && let (Some(peak), Some(time)) = (measured.signed_peak, measured.time_s)

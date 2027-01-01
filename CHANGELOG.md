@@ -18,6 +18,7 @@
 - Die mittlere Drehzahl ist Umdrehungen durch Zeit.
 - DIN EN 60068 gibt ohne Beschleunigungseinheit kein Urteil mehr aus, ISO 10816 warnt bei zu kleiner Bandbreite, und die Signalqualität trifft keine Aussage zur Sensoreignung.
 - Der Kanalrechner erhält Messlücken bei `min` und `max`; `sign(0)` ergibt 0.
+- Die Peak-Erkennung wird bei langen Signalen mit vielen gleich hohen Spitzen nicht mehr quadratisch langsamer.
 - Filterergebnisse nennen die Dämpfung an der Grenzfrequenz (−6 dB) und die wirksame Ordnung.
 
 ### Behoben – Import und Export
@@ -27,6 +28,23 @@
 - Exportierte Dateien erhalten unter Linux die üblichen Dateirechte statt 600.
 - `imc_convert` benennt Ausgaben nach der Eingabedatei, gibt Importwarnungen immer aus, setzt den Stapel nach einer defekten Datei fort und kennt `--rate HZ`.
 - Die Symbole `H`, `S` und `D` gelten nicht mehr als Zeiteinheiten.
+
+### Behoben – Berichte
+
+- Diagramme zeichnen Kurven ohne Überschwinger an Ecken; Rauschen von ±1 erschien zuvor bis etwa ±3.
+- Messwerte, Zeitangaben und Achsen verlieren keine Stellen mehr. Ein Wert knapp neben dem Grenzwert bleibt von ihm unterscheidbar.
+- PowerPoint führt lange Ergebnisse und Tabellen auf Folgefolien fort. Word-Dateien entsprechen dem Dateischema.
+- Der Prüfbericht zeigt Begründungen auf Deutsch, Auslösezeit, Abtastrate, Messkurve mit Grenzen und die SHA-256-Prüfsumme der Messdatei.
+
+### Behoben – Oberfläche
+
+- Messkurven enden an den echten Messwerten; beim Zoomen stammt der sichtbare Bereich aus den Originalwerten.
+- Pulsfenster, Grundlinie und Halbwertsbreiten werden beim Wechsel von Datei oder Kanal zurückgesetzt und im Ergebnis genannt.
+- Eine manuelle Abtastrate gilt in allen Auswertungen und für alle Kanäle desselben Zeitrasters.
+- Importwarnungen stehen im Protokoll und über den Kurven. Jedes Ergebnis nennt Datei, Kanäle und Parameter.
+- Ein zweiter Import verwirft die laufende Arbeit nicht mehr. Vor dem Schließen mit ungesicherten Ergebnissen wird gefragt.
+- Zahlenfelder nehmen das Dezimalkomma an.
+- Die Statistik der Auswahl zählt nur aufgezeichnete Werte.
 
 ### Behoben – Werkzeuge und Tests
 

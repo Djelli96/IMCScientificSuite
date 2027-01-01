@@ -124,10 +124,6 @@ impl AnalysisInput {
         Ok(signal)
     }
 
-    pub fn signals(&self, indices: &[usize]) -> Result<Vec<Signal>> {
-        indices.iter().map(|&index| self.signal(index)).collect()
-    }
-
     /// Zwei Kanäle auf gemeinsamem Zeitraster (Leistung U·I, Tacho + Schwingung).
     pub fn aligned_pair(&self, first: usize, second: usize) -> Result<(Signal, Signal)> {
         let (a, b) = (self.channel(first)?, self.channel(second)?);

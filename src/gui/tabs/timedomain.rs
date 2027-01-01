@@ -25,7 +25,11 @@ pub fn params(ui: &mut egui::Ui, app: &mut App) {
         if run_button(ui, tr!("Statistik der Auswahl", "Statistics for selected channels")) {
             let used = app.state.checked_indices();
             app.analyze(tr!("Statistik", "Statistics"), &used.clone(), vec![], move |input| {
-                Ok(vec![statistics::statistics_table(&input.signals(&used)?)])
+                // Nur aufgezeichnete Werte: interpolierte Fehlwerte würden die Kennwerte verfälschen.
+                let channels = used.iter().map(|&index| input.channel(index)).collect::<anyhow::Result<Vec<_>>>()?;
+                Ok(vec![statistics::channel_statistics_table(
+                    &channels.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
+                )])
             });
         }
         if run_button(ui, tr!("Hüllkurve", "Envelope")) {

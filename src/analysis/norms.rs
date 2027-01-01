@@ -18,7 +18,7 @@ use crate::dsp::{
     fft::{irfft, rfft, rfftfreq},
     integrate,
 };
-use crate::report::{AnalysisOutput, PlotSpec, Series, Table, Value, fmt_num};
+use crate::report::{AnalysisOutput, PlotSpec, Series, Table, Value, fmt_against, fmt_num};
 
 use super::quantity::{G0, Quantity, classify};
 use super::{Signal, time_series_plot};
@@ -209,7 +209,9 @@ pub fn iso_10816(sig: &Signal, class: MachineClass, f_low: f64) -> Result<Analys
             (tr!("Bedeutung", "Meaning"), meaning.into(), ""),
         ],
     ));
-    out.summary.push(format!("v_RMS = {} mm/s → Zone {z}: {meaning}.", fmt_num(rms)));
+    // Knapp neben einer Zonengrenze muss der Wert von ihr unterscheidbar bleiben.
+    let nearest = l.into_iter().min_by(|a, b| (a - rms).abs().total_cmp(&(b - rms).abs())).unwrap_or(f64::NAN);
+    out.summary.push(format!("v_RMS = {} mm/s → Zone {z}: {meaning}.", fmt_against(rms, nearest).0));
     let upper = 0.95 * sig.fs / 2.0;
     if upper < 1000.0 {
         out.summary.push(tr_fmt!(
@@ -473,10 +475,11 @@ pub fn din_en_60068(sig: &Signal, limit_g: Option<f64>) -> AnalysisOutput {
     if let Some(l) = limit_g.filter(|_| is_acceleration) {
         rows.push((tr!("Grenzwert (Spitze)", "Limit (peak)"), Value::Num(l), "g"));
         rows.push((tr!("Bestanden", "Passed"), Value::Bool(peak <= l), ""));
+        let (peak_text, limit_text) = fmt_against(peak, l);
         out.summary.push(if peak <= l {
-            tr_fmt!("Bestanden: Spitze {} g ≤ {} g.", "Pass: peak {} g ≤ {} g.", fmt_num(peak), fmt_num(l))
+            tr_fmt!("Bestanden: Spitze {} g ≤ {} g.", "Pass: peak {} g ≤ {} g.", peak_text, limit_text)
         } else {
-            tr_fmt!("NICHT bestanden: Spitze {} g > {} g.", "Fail: peak {} g > {} g.", fmt_num(peak), fmt_num(l))
+            tr_fmt!("NICHT bestanden: Spitze {} g > {} g.", "Fail: peak {} g > {} g.", peak_text, limit_text)
         });
     }
     if !is_acceleration {
