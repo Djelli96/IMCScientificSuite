@@ -122,12 +122,39 @@ pub(super) fn grid_to_table_with_columns(grid: &[Vec<Cell>]) -> anyhow::Result<(
         }
     }
 
+    // Nicht lesbare Zellen dürfen nicht unbemerkt zu Messlücken werden. Text
+    // unterhalb der letzten Messzeile (Fußnoten) zählt nicht dazu.
+    let data_end = (data_start..grid.len()).rev().find(|&r| is_numeric_row(&grid[r])).map_or(data_start, |r| r + 1);
+    let mut unreadable = vec![(0usize, String::new()); width];
+    let mut number_like = vec![false; width];
+    for row in &grid[data_start..data_end] {
+        for ((cell, (count, example)), like) in row.iter().zip(&mut unreadable).zip(&mut number_like) {
+            if let Cell::Text(text) = cell {
+                if *count == 0 {
+                    *example = text.chars().take(40).collect();
+                }
+                *count += 1;
+                *like |= ambiguous_thousands(text);
+            }
+        }
+    }
+
     // Reine Textspalten entfernen
     let mut notes = Vec::new();
     let keep: Vec<bool> = columns.iter().map(|c| c.iter().any(|v| v.is_finite())).collect();
     let mut t = RawTable::default();
     let mut retained_columns = Vec::new();
     for i in 0..width {
+        // A text column is normal (comments, clock times) unless its header
+        // declares a unit or its cells only fail because of their separators.
+        let (count, example) = &unreadable[i];
+        if *count > 0 && (keep[i] || !units[i].is_empty() || number_like[i]) {
+            t.warnings.push(tr_fmt!(
+                "Spalte '{}': {count} Zelle(n) im Messbereich nicht als Zahl lesbar (z. B. '{example}') – als fehlend behandelt.",
+                "Column '{}': {count} cell(s) in the data range are not readable as numbers (e.g. '{example}'); treated as missing.",
+                headers[i]
+            ));
+        }
         if keep[i] {
             retained_columns.push(i);
             t.headers.push(headers[i].clone());
@@ -151,6 +178,14 @@ pub(super) fn grid_to_table_with_columns(grid: &[Vec<Cell>]) -> anyhow::Result<(
     }
     t.notes = notes;
     Ok((t, retained_columns))
+}
+
+/// `1.234` may be a grouped integer or a decimal number in the other notation.
+fn ambiguous_thousands(text: &str) -> bool {
+    let digits = text.trim().trim_start_matches(['+', '-']);
+    digits
+        .split_once(['.', ','])
+        .is_some_and(|(integer, rest)| (1..=3).contains(&integer.len()) && rest.len() == 3 && integer.bytes().chain(rest.bytes()).all(|b| b.is_ascii_digit()))
 }
 
 fn looks_like_unit_row(row: &[Cell]) -> bool {

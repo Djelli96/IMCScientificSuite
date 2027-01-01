@@ -18,6 +18,16 @@ pub struct RawTable {
     /// Spaltenweise Werte; nicht numerische Zellen sind `NaN`
     pub columns: Vec<Vec<f64>>,
     pub notes: Vec<String>,
+    /// Import problems that affect measurement values, separate from notes.
+    pub warnings: Vec<String>,
+}
+
+/// Value columns that share one axis column, as written by the suite's exports.
+struct AxisGroup {
+    axis: usize,
+    /// Conversion to seconds; `None` for frequency, distance or index axes.
+    factor: Option<f64>,
+    values: std::ops::Range<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -110,6 +120,80 @@ impl RawTable {
         cfg
     }
 
+    /// Recognize tables that repeat an X column before its own value columns:
+    /// `A: X [s];A [V];B: X [s];B [V]` (CSV export) or `Zeit [s];A;Zeit [s];B`
+    /// (Excel export). Returns `None` if one time column applies to the table.
+    fn axis_groups(&self) -> Option<Vec<AxisGroup>> {
+        let base = |i: usize| without_duplicate_suffix(&self.headers[i]);
+        let is_exported_axis = |i: usize| base(i).rsplit_once(": X [").is_some_and(|(_, unit)| unit.ends_with(']'));
+        let columns = 0..self.headers.len();
+        let exported = columns.clone().any(is_exported_axis);
+        let time = columns
+            .clone()
+            .find(|&i| units::looks_like_time_header(base(i)) && self.column_time_unit(i).is_some());
+        let is_axis = |&i: &usize| {
+            if exported {
+                is_exported_axis(i)
+            } else {
+                time.is_some_and(|time| base(i) == base(time)) || matches!(base(i), "x [Hz]" | "x [index]" | "x []")
+            }
+        };
+        let axes: Vec<_> = columns.filter(is_axis).collect();
+        if axes.first() != Some(&0) {
+            return None;
+        }
+        let ends = axes.iter().skip(1).copied().chain([self.headers.len()]);
+        let groups: Vec<_> = axes
+            .iter()
+            .zip(ends)
+            .map(|(&axis, end)| AxisGroup {
+                axis,
+                factor: self.column_time_unit(axis).map(|(_, factor)| factor),
+                values: axis + 1..end,
+            })
+            .collect();
+        let valid = exported || groups.iter().all(|g| is_strictly_increasing(&self.columns[g.axis]));
+        let single_time_axis = groups.len() == 1 && groups[0].factor.is_some() && is_strictly_increasing(&self.columns[0]);
+        (valid && !single_time_axis).then_some(groups)
+    }
+
+    fn paired_channels(&self, groups: &[AxisGroup], ds: &mut Dataset) {
+        for group in groups {
+            let axis = &self.columns[group.axis];
+            let axis_unit = &self.units[group.axis];
+            for i in group.values.clone() {
+                if axis.iter().zip(&self.columns[i]).any(|(x, y)| !x.is_finite() && y.is_finite()) {
+                    self.warn_missing_axis(i, ds);
+                }
+                // The axis defines the length; gaps in the values stay visible.
+                let (xs, values): (Vec<_>, Vec<_>) = axis.iter().zip(&self.columns[i]).filter(|(x, _)| x.is_finite()).unzip();
+                if xs.is_empty() {
+                    continue;
+                }
+                let x = uniform_if_possible(xs, group.factor.unwrap_or(1.0));
+                let mut channel = make_channel(&self.headers[i], &self.units[i], values, x, axis_unit);
+                if group.factor.is_none() {
+                    channel.x_is_time = false;
+                    channel.x_unit = axis_unit.clone();
+                }
+                ds.channels.push(channel);
+            }
+        }
+        ds.notes.push(tr_fmt!(
+            "{} X-Spalten erkannt und den jeweils folgenden Messspalten zugeordnet.",
+            "Recognized {} X columns and assigned each to the value columns that follow it.",
+            groups.len()
+        ));
+    }
+
+    fn warn_missing_axis(&self, column: usize, ds: &mut Dataset) {
+        ds.warn_import(tr_fmt!(
+            "Kanal '{}': Messwerte ohne gültigen Zeitstempel wurden ausgelassen.",
+            "Channel '{}': samples without a valid timestamp were skipped.",
+            self.headers[column]
+        ));
+    }
+
     pub(crate) fn column_time_unit(&self, index: usize) -> Option<(String, f64)> {
         let hint = units::detect_time_unit_in_header(self.headers.get(index)?);
         let unit = self.units.get(index)?.trim();
@@ -141,17 +225,28 @@ impl RawTable {
             notes: self.notes.clone(),
             ..Default::default()
         };
+        for warning in &self.warnings {
+            ds.warn_import(warning.clone());
+        }
+        // A deliberately changed time column or rate applies to the whole table.
+        if *cfg == self.suggest_config()
+            && let Some(groups) = self.axis_groups()
+        {
+            self.paired_channels(&groups, &mut ds);
+            anyhow::ensure!(!ds.channels.is_empty(), tr!("Keine auswertbaren Kanäle gefunden", "No usable channels found"));
+            return Ok(ds);
+        }
 
-        let time: Option<Vec<f64>> = match cfg.time_column {
+        let time: Option<&Vec<f64>> = match cfg.time_column {
             Some(i) => {
                 anyhow::ensure!(i < self.columns.len(), tr!("Ungültige Zeit-Spalte", "Invalid time column"));
                 anyhow::ensure!(
                     cfg.time_unit_seconds.is_finite() && cfg.time_unit_seconds > 0.0,
                     tr!("Ungültige Zeiteinheit", "Invalid time unit")
                 );
-                let time: Vec<f64> = self.columns[i].iter().map(|v| v * cfg.time_unit_seconds).collect();
+                let time = &self.columns[i];
                 anyhow::ensure!(
-                    is_strictly_increasing(&time),
+                    is_strictly_increasing(time),
                     tr!(
                         "Die Zeit-Spalte muss mindestens zwei gültige, streng steigende Zeitwerte enthalten",
                         "The time column must contain at least two valid, strictly increasing timestamps"
@@ -181,11 +276,7 @@ impl RawTable {
                 Some(t) => {
                     // Lücken mit bekanntem Zeitpunkt bleiben im Raster für spätere Interpolation.
                     if t.iter().zip(col).any(|(x, y)| !x.is_finite() && y.is_finite()) {
-                        ds.warn_import(tr_fmt!(
-                            "Kanal '{}': Messwerte ohne gültigen Zeitstempel wurden ausgelassen.",
-                            "Channel '{}': samples without a valid timestamp were skipped.",
-                            self.headers[ci]
-                        ));
+                        self.warn_missing_axis(ci, &mut ds);
                     }
                     let (mut xs, mut vs): (Vec<_>, Vec<_>) = t.iter().copied().zip(col.iter().copied()).filter(|(t, _)| t.is_finite()).unzip();
                     let Some(first) = vs.iter().position(|v| v.is_finite()) else {
@@ -199,7 +290,7 @@ impl RawTable {
                     vs.truncate(last + 1);
                     xs.drain(..first);
                     vs.drain(..first);
-                    let x = uniform_if_possible(xs);
+                    let x = uniform_if_possible(xs, cfg.time_unit_seconds);
                     make_channel(&self.headers[ci], &self.units[ci], vs, x, source_time_unit.as_deref().unwrap_or("s"))
                 }
                 None => {
@@ -262,15 +353,90 @@ fn make_channel(name: &str, unit: &str, values: Vec<f64>, x: XAxis, source_x_uni
     }
 }
 
+/// Remove the ` (2)` that the table reader appends to repeated headers.
+fn without_duplicate_suffix(header: &str) -> &str {
+    header
+        .strip_suffix(')')
+        .and_then(|h| h.rsplit_once(" ("))
+        .filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(header, |(base, _)| base)
+}
+
 /// Wandelt explizite Stützstellen in eine äquidistante Achse um, wenn sie es sind.
-fn uniform_if_possible(xs: Vec<f64>) -> XAxis {
+/// `factor` rechnet die Tabelleneinheit in die Einheit der Achse um.
+fn uniform_if_possible(mut xs: Vec<f64>, factor: f64) -> XAxis {
+    let rounded = rounded_grid(&xs, factor);
+    xs.iter_mut().for_each(|x| *x *= factor);
     if let Some(step) = super::median_step(&xs) {
         let regular = xs.windows(2).all(|w| (((w[1] - w[0]) - step) / step).abs() < 1e-6);
         if regular {
             return XAxis::Uniform { dx: step, x0: xs[0] };
         }
     }
-    XAxis::Explicit(xs)
+    rounded.unwrap_or(XAxis::Explicit(xs))
+}
+
+/// Find the uniform grid behind time stamps printed with few decimals, such as
+/// 0.000333, 0.000667, 0.001 for 3 kHz. Every stamp must lie within half a unit
+/// of the last printed digit, so gaps and jitter beyond that digit never qualify.
+fn rounded_grid(xs: &[f64], factor: f64) -> Option<XAxis> {
+    /// Coarser stamps could hide a missing sample in the rounding error.
+    const MIN_STEP_IN_DIGITS: f64 = 10.0;
+    if xs.len() < 4 {
+        return None;
+    }
+    // A decimal with at most `d` digits after the point is reproduced exactly
+    // by the correctly rounded quotient of two exact integers.
+    let digits = (0..=12).find(|&d| {
+        let scale = 10f64.powi(d);
+        xs.iter().all(|x| (x * scale).abs() < 9e15 && (x * scale).round() / scale == *x)
+    })?;
+    let quantum = 10f64.powi(-digits);
+    let n = (xs.len() - 1) as f64;
+    let step = (xs[xs.len() - 1] - xs[0]) / n;
+    if !step.is_finite() || step < MIN_STEP_IN_DIGITS * quantum {
+        return None;
+    }
+    // Lowest and highest residual against a line through the first stamp.
+    let residuals = |dx: f64| {
+        xs.iter().enumerate().fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), (i, x)| {
+            let residual = (x - xs[0]) - i as f64 * dx;
+            (low.min(residual), high.max(residual))
+        })
+    };
+    let noise = 8.0 * f64::EPSILON * xs[0].abs().max(xs[xs.len() - 1].abs());
+    let allowed = quantum * (1.0 + 1e-6) + noise;
+    let spread = |dx: f64| {
+        let (low, high) = residuals(dx);
+        high - low
+    };
+    // Rounding both ends by half a digit changes the slope by at most q / n.
+    if spread(step) > 2.0 * allowed {
+        return None;
+    }
+    // Any slope within the rounding error fits equally well: prefer a round
+    // sample rate, otherwise minimize the (convex) spread.
+    let rate = 1.0 / (step * factor);
+    let simple = (0..6).map(|decimals| {
+        let scale = 10f64.powi(decimals - rate.log10().floor() as i32);
+        1.0 / ((rate * scale).round() / scale * factor)
+    });
+    let dx = simple.into_iter().find(|&dx| spread(dx) <= allowed).or_else(|| {
+        let (mut low, mut high) = (step - 1.1 * quantum / n, step + 1.1 * quantum / n);
+        for _ in 0..40 {
+            let (a, b) = (low + (high - low) / 3.0, high - (high - low) / 3.0);
+            if spread(a) <= spread(b) { high = b } else { low = a }
+        }
+        let dx = (low + high) / 2.0;
+        (spread(dx) <= allowed).then_some(dx)
+    })?;
+    let (low, high) = residuals(dx);
+    // Keep the recorded start unless the other stamps rule it out.
+    let shift = if low.abs().max(high) <= allowed / 2.0 { 0.0 } else { (low + high) / 2.0 };
+    Some(XAxis::Uniform {
+        dx: dx * factor,
+        x0: (xs[0] + shift) * factor,
+    })
 }
 
 /// Entfernt führende/abschließende Lücken ohne innere Messlücken zu verändern.
@@ -408,5 +574,94 @@ mod tests {
         let ch = &ds.channels[0];
         assert_eq!(ch.x_values(), [0.5, 1.0, 1.5]);
         assert!(ch.values[1].is_nan());
+    }
+
+    #[test]
+    fn time_stamps_rounded_to_printed_digits_form_a_uniform_grid() {
+        for (rate, decimals) in [(3000.0, 6), (44_100.0, 7), (60.0, 4), (7.0, 3), (3.0, 2)] {
+            for unit in ["s", "ms"] {
+                // Column values as parsed from text with a fixed number of decimals.
+                let scale = if unit == "ms" { 1e3 } else { 1.0 };
+                let decimals = if unit == "ms" { decimals - 3_i32.min(decimals) } else { decimals };
+                if decimals == 0 {
+                    continue;
+                }
+                let time: Vec<f64> = (0..2000)
+                    .map(|i| format!("{:.*}", decimals as usize, i as f64 / rate * scale).parse().unwrap())
+                    .collect();
+                let t = RawTable {
+                    headers: vec!["Zeit".into(), "U".into()],
+                    units: vec![unit.into(), "V".into()],
+                    columns: vec![time.clone(), vec![1.0; time.len()]],
+                    ..Default::default()
+                };
+                let ds = t.to_dataset(&t.suggest_config()).unwrap();
+                let XAxis::Uniform { dx, x0 } = ds.channels[0].x else {
+                    panic!("{rate} Hz, {decimals} decimals in {unit}")
+                };
+                assert!((dx * rate - 1.0).abs() < 1e-12 && x0 == 0.0, "{rate} Hz: dx {dx}, x0 {x0}");
+            }
+        }
+    }
+
+    #[test]
+    fn gaps_and_jitter_beyond_the_printed_digits_stay_explicit() {
+        let grid: Vec<f64> = (0..300).map(|i| (i as f64 / 3000.0 * 1e6).round() / 1e6).collect();
+        let mut gap = grid.clone();
+        gap.remove(150);
+        let mut jitter = grid.clone();
+        jitter[100] = (jitter[100] * 1e6 + 2.0).round() / 1e6;
+        let mut drift = grid.clone();
+        drift.iter_mut().skip(200).for_each(|t| *t = (*t * 1e6 + 3.0).round() / 1e6);
+        for xs in [
+            gap,
+            jitter,
+            drift,
+            // Too coarse: a missing sample could look like rounding.
+            vec![0.0, 1.0, 2.0, 4.0, 5.0],
+            vec![0.0, 10.0, 20.0, 40.0, 50.0],
+            vec![0.0, 0.0003, 0.0007, 0.001],
+        ] {
+            assert!(matches!(uniform_if_possible(xs.clone(), 1.0), XAxis::Explicit(x) if x == xs));
+        }
+    }
+
+    #[test]
+    fn repeated_time_columns_apply_to_the_values_that_follow() {
+        let csv = "A: X [s];A [V];B: X [s];B [A]\n0;1;0;10\n1;2;0.1;20\n2;3;0.2;30\n;;0.3;40";
+        let twice = "Zeit [s];A [V];Zeit [s];B [A]\n0;1;0;10\n1;2;0.1;20\n2;3;0.2;30\n;;0.3;40";
+        for text in [csv, twice] {
+            let t = crate::io::text::read_text(text.as_bytes()).unwrap();
+            let ds = t.to_dataset(&t.suggest_config()).unwrap();
+            assert_eq!(ds.channel_names(), ["A [V]", "B [A]"]);
+            assert_eq!(ds.channels[0].x, XAxis::Uniform { dx: 1.0, x0: 0.0 });
+            assert_eq!(ds.channels[0].values, [1.0, 2.0, 3.0]);
+            assert!((ds.channels[1].dx().unwrap() - 0.1).abs() < 1e-12);
+            assert_eq!(ds.channels[1].values, [10.0, 20.0, 30.0, 40.0]);
+            assert!(ds.metadata.import_warnings.is_empty());
+        }
+        // A measured duration is not an axis, and a manual choice stays global.
+        let t = crate::io::text::read_text("Time [s];U;t_rise [ms];I\n0;1;1;4\n1;2;2;5\n2;3;3;6".as_bytes()).unwrap();
+        assert_eq!(t.to_dataset(&t.suggest_config()).unwrap().channels.len(), 3);
+        let t = crate::io::text::read_text(csv.as_bytes()).unwrap();
+        let manual = TableConfig {
+            fallback_rate: 50.0,
+            ..Default::default()
+        };
+        let ds = t.to_dataset(&manual).unwrap();
+        assert_eq!(ds.channels.len(), 4);
+        assert_eq!(ds.channels[1].sample_rate(), Some(50.0));
+    }
+
+    #[test]
+    fn exported_spectra_and_single_samples_keep_their_axes() {
+        let csv = "U: X [s],U [V],FFT: X [Hz],FFT [V],P: X [s],P [A]\n0,1,0,7,42,9\n0.5,2,50,8,,\n1,3,100,9,,\n";
+        let t = crate::io::text::read_text(csv.as_bytes()).unwrap();
+        let ds = t.to_dataset(&t.suggest_config()).unwrap();
+        assert_eq!(ds.channels.len(), 3);
+        assert!(!ds.channels[1].x_is_time);
+        assert_eq!(ds.channels[1].x_unit, "Hz");
+        assert_eq!(ds.channels[1].x_values(), [0.0, 50.0, 100.0]);
+        assert_eq!((ds.channels[2].x_at(0), ds.channels[2].len()), (42.0, 1));
     }
 }
