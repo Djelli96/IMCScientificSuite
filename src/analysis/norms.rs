@@ -210,6 +210,15 @@ pub fn iso_10816(sig: &Signal, class: MachineClass, f_low: f64) -> Result<Analys
         ],
     ));
     out.summary.push(format!("v_RMS = {} mm/s → Zone {z}: {meaning}.", fmt_num(rms)));
+    let upper = 0.95 * sig.fs / 2.0;
+    if upper < 1000.0 {
+        out.summary.push(tr_fmt!(
+            "Achtung: Die Abtastrate {} Hz begrenzt das Band auf {} Hz statt 1000 Hz. Anteile darüber fehlen – v_RMS und Zone können zu günstig ausfallen.",
+            "Warning: The sampling rate of {} Hz limits the band to {} Hz instead of 1000 Hz. Components above are missing, so v_RMS and the zone may be too favorable.",
+            fmt_num(sig.fs),
+            fmt_num(upper)
+        ));
+    }
     if classify(&sig.unit).0 == Quantity::Acceleration {
         out.summary.push(tr_fmt!(
             "Geschwindigkeit durch Integration der Beschleunigung ({}) im Frequenzbereich berechnet.",
@@ -441,7 +450,8 @@ pub fn iso_2631(sig: &Signal, weighting: Weighting, exposure_hours: f64) -> Resu
 
 pub fn din_en_60068(sig: &Signal, limit_g: Option<f64>) -> AnalysisOutput {
     let (q, factor, _) = classify(&sig.unit);
-    let to_g = if q == Quantity::Acceleration { factor / G0 } else { 1.0 };
+    let is_acceleration = q == Quantity::Acceleration;
+    let (to_g, unit) = if is_acceleration { (factor / G0, "g") } else { (1.0, sig.unit.as_str()) };
     let peak = dsp::max_abs(&sig.values) * to_g;
     let rms = dsp::rms(&dsp::detrend_constant(&sig.values)) * to_g;
     let mut out = AnalysisOutput::new(
@@ -449,11 +459,18 @@ pub fn din_en_60068(sig: &Signal, limit_g: Option<f64>) -> AnalysisOutput {
         tr!("Prüfung nach DIN EN 60068-2-6 / -64", "Test according to DIN EN 60068-2-6 / -64"),
         sig.label(),
     );
-    let mut rows = vec![
-        (tr!("Spitzenbeschleunigung", "Peak acceleration"), Value::Num(peak), "g"),
-        (tr!("Effektivwert (g_RMS)", "RMS (g_RMS)"), Value::Num(rms), "g"),
-    ];
-    if let Some(l) = limit_g {
+    let mut rows = if is_acceleration {
+        vec![
+            (tr!("Spitzenbeschleunigung", "Peak acceleration"), Value::Num(peak), unit),
+            (tr!("Effektivwert (g_RMS)", "RMS (g_RMS)"), Value::Num(rms), unit),
+        ]
+    } else {
+        vec![
+            (tr!("Spitzenwert", "Peak value"), Value::Num(peak), unit),
+            (tr!("Effektivwert (ohne Gleichanteil)", "RMS (excluding DC)"), Value::Num(rms), unit),
+        ]
+    };
+    if let Some(l) = limit_g.filter(|_| is_acceleration) {
         rows.push((tr!("Grenzwert (Spitze)", "Limit (peak)"), Value::Num(l), "g"));
         rows.push((tr!("Bestanden", "Passed"), Value::Bool(peak <= l), ""));
         out.summary.push(if peak <= l {
@@ -462,10 +479,10 @@ pub fn din_en_60068(sig: &Signal, limit_g: Option<f64>) -> AnalysisOutput {
             tr_fmt!("NICHT bestanden: Spitze {} g > {} g.", "Fail: peak {} g > {} g.", fmt_num(peak), fmt_num(l))
         });
     }
-    if q != Quantity::Acceleration {
+    if !is_acceleration {
         out.summary.push(tr_fmt!(
-            "Hinweis: Einheit '{}' ist keine Beschleunigung – Werte unverändert als g interpretiert.",
-            "Note: Unit '{}' is not an acceleration unit; values were interpreted as g without conversion.",
+            "Keine Bewertung: Einheit '{}' ist keine Beschleunigung (g, m/s²). Der Grenzwert in g ist nicht anwendbar.",
+            "Not assessed: Unit '{}' is not an acceleration unit (g, m/s²). The limit in g does not apply.",
             sig.unit
         ));
     }

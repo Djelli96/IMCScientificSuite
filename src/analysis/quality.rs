@@ -96,11 +96,11 @@ pub fn evaluate(sig: &Signal, q: &Quality, drift_threshold: f64) -> Assessment {
             noise: tr!("nicht bestimmbar", "not assessable"),
             drift: tr!("nicht bestimmbar", "not assessable"),
             quality: tr!("nicht auswertbar", "not assessable"),
-            recommendation: tr!("Sensor prüfen", "Check the sensor"),
+            recommendation: tr!("Keine Kennzahl möglich", "No score available"),
             notes: vec![
                 tr!(
-                    "Konstantes Signal oder zu wenige Messwerte – Sensor prüfen.",
-                    "Constant signal or too few samples – check the sensor."
+                    "Konstantes Signal oder zu wenige Messwerte – Verkabelung, Messbereich und Aufzeichnung prüfen.",
+                    "Constant signal or too few samples – check wiring, measuring range and recording."
                 )
                 .into(),
             ],
@@ -123,6 +123,13 @@ pub fn evaluate(sig: &Signal, q: &Quality, drift_threshold: f64) -> Assessment {
             fmt_num(q.clipping_percent)
         ));
     }
+    notes.push(
+        tr!(
+            "Die Kennzahl bezieht Rauschen und Verzerrung auf die stärkste Spektrallinie. Bei breitbandigen Signalen, Mehrtonsignalen, Gleichgrößen und Rampen ist sie auch bei einwandfreier Messung niedrig; eine Aussage über den Sensor ist daraus nicht ableitbar.",
+            "The score relates noise and distortion to the strongest spectral line. Broadband, multi-tone, DC and ramp signals score low even when measured perfectly, so it says nothing about the sensor."
+        )
+        .into(),
+    );
     let score = score.clamp(0.0, 100.0);
     Assessment {
         score,
@@ -139,25 +146,20 @@ pub fn evaluate(sig: &Signal, q: &Quality, drift_threshold: f64) -> Assessment {
             tr!("vorhanden", "present")
         },
         quality: if score >= 90.0 {
-            tr!("sehr gut", "very good")
+            tr!("sehr hoch", "very high")
         } else if score >= 75.0 {
-            tr!("gut", "good")
+            tr!("hoch", "high")
         } else if score >= 50.0 {
-            tr!("ausreichend", "adequate")
+            tr!("mittel", "moderate")
         } else {
-            tr!("mangelhaft", "poor")
+            tr!("niedrig", "low")
         },
         recommendation: if score >= 75.0 {
-            tr!("Sensor geeignet für Serienprüfung", "Sensor suitable for production testing")
-        } else if score >= 50.0 {
-            tr!(
-                "Sensor bedingt geeignet – erneute Prüfung empfohlen",
-                "Sensor marginally suitable – retesting recommended"
-            )
+            tr!("Kennwerte unauffällig", "Metrics unremarkable")
         } else {
             tr!(
-                "Sensor nicht geeignet – Ursachenanalyse erforderlich",
-                "Sensor unsuitable – root cause analysis required"
+                "Kennwerte weichen von einem sauberen Einzelton ab – Signalverlauf ansehen",
+                "Metrics differ from a clean single tone – inspect the signal"
             )
         },
         notes,
@@ -192,18 +194,22 @@ pub fn quality_analysis(sig: &Signal) -> AnalysisOutput {
         ],
     ));
     out.tables.push(Table::key_values(
-        tr!("Automatische Bewertung", "Automatic assessment"),
+        tr!("Automatische Einordnung", "Automatic classification"),
         vec![
-            (tr!("Qualitätsscore", "Quality score"), a.score.into(), "%"),
+            (
+                tr!("Kennzahl (Bezug: sauberer Einzelton)", "Score (relative to a clean single tone)"),
+                a.score.into(),
+                "%",
+            ),
             (tr!("Rauschen", "Noise"), a.noise.into(), ""),
             ("Drift", a.drift.into(), ""),
-            (tr!("Signalqualität", "Signal quality"), a.quality.into(), ""),
-            (tr!("Empfehlung", "Recommendation"), a.recommendation.into(), ""),
+            (tr!("Einstufung", "Rating"), a.quality.into(), ""),
+            (tr!("Hinweis", "Note"), a.recommendation.into(), ""),
         ],
     ));
     out.summary.push(tr_fmt!(
-        "Qualitätsscore {} % – {}. {}",
-        "Quality score {}% – {}. {}",
+        "Kennzahl {} % – {}. {}.",
+        "Score {}% – {}. {}.",
         fmt_num(a.score),
         a.quality,
         a.recommendation
