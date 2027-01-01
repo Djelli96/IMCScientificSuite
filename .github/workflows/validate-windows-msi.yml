@@ -1,18 +1,14 @@
-name: Validate Windows MSI with native Windows Installer
+# Checks an MSI that is already published as a release asset of this repository.
+# No workflow builds the MSI, so this deliberately does not run on pushes: a
+# result says nothing about the current sources or installer recipes.
+name: Validate a published Windows MSI
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - '.github/workflows/validate-windows-msi.yml'
-      - 'installer/ScientificSuite*.wxs'
-      - 'installer/validate-msi*'
   workflow_dispatch:
     inputs:
       candidate_asset:
-        description: Candidate MSI asset in this repository (version inferred from the file name)
+        description: Published MSI asset name, e.g. Didi-Scientific-IMC-Suite-Setup-0.9.5-x64.msi (version inferred from the name)
         required: true
-        default: Didi-Scientific-IMC-Suite-Setup-0.7.1-x64-r2.msi
         type: string
       candidate_sha256:
         description: Expected SHA-256 of the candidate MSI
@@ -27,13 +23,11 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 15
     env:
-      # The push check exercises the exact repaired 0.7.1 release artifact.
-      # Manual dispatch can select a later candidate explicitly.
-      CANDIDATE_ASSET: ${{ inputs.candidate_asset || 'Didi-Scientific-IMC-Suite-Setup-0.7.1-x64-r2.msi' }}
-      CANDIDATE_SHA256: ${{ inputs.candidate_sha256 || '3f7b743f8ca6c3ad001ff182eed4cc868494809380fbebf6ddd0fcc66d5804e6' }}
+      CANDIDATE_ASSET: ${{ inputs.candidate_asset }}
+      CANDIDATE_SHA256: ${{ inputs.candidate_sha256 }}
     steps:
       - name: Check out validation helper
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Download fixed-release baseline and candidate
         shell: pwsh
@@ -64,7 +58,7 @@ jobs:
 
       - name: Upload native Windows Server validation logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: native-windows-server-2022-msi-validation
           path: artifacts/logs/
