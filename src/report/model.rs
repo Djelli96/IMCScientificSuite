@@ -67,6 +67,11 @@ impl From<bool> for Value {
 
 /// Zahl mit bis zu 6 signifikanten Stellen und lokalisiertem Dezimaltrennzeichen.
 pub fn fmt_num(v: f64) -> String {
+    localize(plain_num(v))
+}
+
+/// Wie [`fmt_num`], aber immer mit Dezimalpunkt.
+pub(crate) fn plain_num(v: f64) -> String {
     if v.is_nan() {
         return "–".into();
     }
@@ -77,21 +82,99 @@ pub fn fmt_num(v: f64) -> String {
         return "0".into();
     }
     let a = v.abs();
-    let s = if !(1e-3..1e6).contains(&a) {
-        let s = format!("{v:.4e}");
-        // 1.2340e-5 → 1,234e-5
+    if !(1e-3..1e7).contains(&a) {
+        // Große Zahlen behalten alle 6 Stellen, 1.2340e-5 → 1,234e-5
+        let s = if a < 1.0 { format!("{v:.4e}") } else { format!("{v:.5e}") };
         let (m, e) = s.split_once('e').unwrap();
         let m = trim_zeros(m);
         format!("{m}e{e}")
     } else {
+        // Ganze Stellen werden nie gerundet weggelassen: 1000049 bleibt 1000049.
         let digits = (6 - (a.log10().floor() as i32 + 1)).clamp(0, 9) as usize;
         trim_zeros(&format!("{v:.digits$}"))
-    };
+    }
+}
+
+/// Dezimalpunkt durch das Trennzeichen der Berichtssprache ersetzen.
+pub(crate) fn localize(s: String) -> String {
     if crate::locale::Language::current() == crate::locale::Language::German {
         s.replace('.', ",")
     } else {
         s
     }
+}
+
+/// Zahl mit fester Zahl an Nachkommastellen, ohne überflüssige Nullen.
+pub fn fmt_fixed(v: f64, decimals: usize) -> String {
+    if !v.is_finite() {
+        return fmt_num(v);
+    }
+    let s = trim_zeros(&format!("{v:.decimals$}"));
+    localize(if s == "-0" { "0".into() } else { s })
+}
+
+/// Volle Genauigkeit: kürzeste Darstellung, die den Messwert eindeutig wiedergibt.
+pub fn fmt_exact(v: f64) -> String {
+    if !v.is_finite() {
+        return fmt_num(v);
+    }
+    let a = v.abs();
+    localize(if a == 0.0 || (1e-6..1e15).contains(&a) {
+        v.to_string()
+    } else {
+        format!("{v:e}")
+    })
+}
+
+/// Messwert und Grenzwert so, dass verschiedene Zahlen nie gleich aussehen:
+/// 12.00004 gegen 12 ergibt „12,00004“ und „12“ statt zweimal „12“.
+pub fn fmt_against(value: f64, limit: f64) -> (String, String) {
+    let short = (fmt_num(value), fmt_num(limit));
+    if short.0 != short.1 || value == limit || !value.is_finite() || !limit.is_finite() {
+        return short;
+    }
+    let decimals = decimals_for(value - limit);
+    let fixed = (fmt_fixed(value, decimals), fmt_fixed(limit, decimals));
+    if decimals <= 12 && fixed.0 != fixed.1 {
+        fixed
+    } else {
+        (fmt_exact(value), fmt_exact(limit))
+    }
+}
+
+/// Nachkommastellen, mit denen ein Abstand `gap` sichtbar bleibt (eine Stelle Reserve).
+fn decimals_for(gap: f64) -> usize {
+    (1.0 - gap.abs().log10()).ceil().clamp(0.0, 17.0) as usize
+}
+
+/// Zeitwert in Sekunden. Ab 1000 s zählen Nachkommastellen statt signifikanter
+/// Stellen, sonst fielen lange Aufnahmen auf volle Sekunden zusammen.
+pub fn fmt_time(v: f64, decimals: usize) -> String {
+    let a = v.abs();
+    if (1e3..1e12).contains(&a) {
+        fmt_fixed(v, decimals.max(3))
+    } else if decimals > 0 && (1e-3..1e3).contains(&a) {
+        fmt_fixed(v, decimals.max((5.0 - a.log10().floor()) as usize))
+    } else {
+        fmt_num(v)
+    }
+}
+
+/// Zellen, deren Werte verschieden sind, aber gleich angezeigt würden, und die zur
+/// Unterscheidung nötigen Nachkommastellen. Rundungsrauschen zählt nicht als Unterschied.
+fn colliding(group: &mut [(usize, usize, f64)], show: impl Fn(f64) -> String, noise: f64) -> (Vec<(usize, usize, f64)>, usize) {
+    group.sort_by(|a, b| a.2.total_cmp(&b.2));
+    let mut hits = Vec::new();
+    let mut decimals = 0;
+    for pair in group.windows(2) {
+        let (a, b) = (pair[0].2, pair[1].2);
+        let tolerance = (4.0 * f64::EPSILON * a.abs().max(b.abs())).max(noise);
+        if b - a > tolerance && show(a) == show(b) {
+            decimals = decimals.max(decimals_for(b - a));
+            hits.extend_from_slice(pair);
+        }
+    }
+    (hits, decimals)
 }
 
 fn trim_zeros(s: &str) -> String {
@@ -137,12 +220,52 @@ impl Table {
         self
     }
 
+    /// Alle Zellen als Text. Zeitwerte bleiben auch bei großem Zeitursprung
+    /// unterscheidbar; in Kennwerttabellen sehen verschiedene Werte gleicher Einheit
+    /// (Messwert und Grenzwert) nie gleich aus.
+    pub fn display_rows(&self) -> Vec<Vec<String>> {
+        let mut cells: Vec<Vec<String>> = self.rows.iter().map(|r| r.iter().map(Value::display).collect()).collect();
+        let key_values = self.headers.len() == 3;
+        // (Zeile, Spalte, Wert) je Einheit
+        let mut times: Vec<(usize, usize, f64)> = Vec::new();
+        let mut units: Vec<(&str, Vec<(usize, usize, f64)>)> = Vec::new();
+        for (i, row) in self.rows.iter().enumerate() {
+            let unit = match row.get(2) {
+                Some(Value::Text(u)) if key_values => u.as_str(),
+                _ => "",
+            };
+            for (c, value) in row.iter().enumerate() {
+                let &Value::Num(v) = value else { continue };
+                if !v.is_finite() {
+                    continue;
+                }
+                if self.headers.get(c).is_some_and(|h| h.trim_end().ends_with("[s]")) || (c == 1 && unit == "s") {
+                    times.push((i, c, v));
+                } else if c == 1 && !unit.is_empty() {
+                    match units.iter_mut().find(|g| g.0 == unit) {
+                        Some(g) => g.1.push((i, c, v)),
+                        None => units.push((unit, vec![(i, c, v)])),
+                    }
+                }
+            }
+        }
+        let decimals = colliding(&mut times, |v| fmt_time(v, 0), 1e-9).1.min(9);
+        for (i, c, v) in times {
+            cells[i][c] = fmt_time(v, decimals);
+        }
+        for (_, mut group) in units {
+            let (hits, decimals) = colliding(&mut group, fmt_num, 0.0);
+            for (i, c, v) in hits {
+                cells[i][c] = if decimals <= 12 { fmt_fixed(v, decimals) } else { fmt_exact(v) };
+            }
+        }
+        cells
+    }
+
     /// Als ausgerichteter Text (für die Ergebnisanzeige).
     pub fn to_text(&self, max_rows: usize) -> String {
         let mut cells: Vec<Vec<String>> = vec![self.headers.clone()];
-        for r in self.rows.iter().take(max_rows) {
-            cells.push(r.iter().map(|v| v.display()).collect());
-        }
+        cells.extend(self.display_rows().into_iter().take(max_rows));
         let ncol = self.headers.len();
         let widths: Vec<usize> = (0..ncol)
             .map(|c| cells.iter().map(|r| r.get(c).map(|s| s.chars().count()).unwrap_or(0)).max().unwrap_or(0))
@@ -364,5 +487,48 @@ mod tests {
         assert_eq!(fmt_num(-0.25), "-0,25");
         assert_eq!(fmt_num(50.0), "50");
         assert_eq!(fmt_num(f64::NAN), "–");
+        assert_eq!(fmt_num(1_000_049.0), "1000049");
+        assert_eq!(fmt_num(1_234_567.8), "1234568");
+        assert_eq!(fmt_num(16_777_217.0), "1,67772e7");
+    }
+
+    #[test]
+    fn a_value_just_over_its_limit_never_looks_equal_to_it() {
+        assert_eq!(fmt_against(12.00004, 12.0), ("12,00004".into(), "12".into()));
+        assert_eq!(fmt_against(12.5, 12.0), ("12,5".into(), "12".into()));
+        assert_eq!(fmt_against(12.0, 12.0), ("12".into(), "12".into()));
+        for (v, l) in [(12.0f64.next_up(), 12.0), (3.2e-9f64.next_up(), 3.2e-9), (1e20f64.next_up(), 1e20)] {
+            let (a, b) = fmt_against(v, l);
+            assert_ne!(a, b);
+        }
+        let t = Table::key_values(
+            "",
+            vec![("Spitze", 12.00004.into(), "g"), ("RMS", 3.5.into(), "g"), ("Grenzwert", 12.0.into(), "g")],
+        );
+        let rows = t.display_rows();
+        assert_eq!([&rows[0][1], &rows[1][1], &rows[2][1]], ["12,00004", "3,5", "12"]);
+    }
+
+    #[test]
+    fn event_times_stay_distinguishable_at_large_offsets() {
+        for origin in [110_000.0, 1_767_225_600.0] {
+            let mut t = Table::new("", &["Nr.", "Beginn [s]", "Ende [s]", "Dauer [s]"]);
+            for k in 0..3 {
+                let start = origin + k as f64 * 0.4;
+                t.push(vec![k.into(), start.into(), (start + 0.26).into(), 0.26.into()]);
+            }
+            let rows = t.display_rows();
+            let mut seen: Vec<_> = rows.iter().flat_map(|r| [r[1].clone(), r[2].clone()]).collect();
+            seen.sort();
+            seen.dedup();
+            assert_eq!(seen.len(), 6, "{rows:?}");
+            assert_eq!(rows[0][3], "0,26");
+        }
+        // Mikrosekundenabstand bei großem Ursprung
+        let mut t = Table::new("", &["Zeitpunkt [s]"]);
+        t.push(vec![100.000001.into()]);
+        t.push(vec![100.000003.into()]);
+        let rows = t.display_rows();
+        assert_ne!(rows[0][0], rows[1][0]);
     }
 }
