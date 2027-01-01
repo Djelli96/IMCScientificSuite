@@ -14,3 +14,4 @@
 - Vor dem Bau des Linux-Pakets laufen die Tests; zum Paket entsteht eine Datei `SHA256SUMS`.
 - Die Windows-MSI-Prüfung läuft nur noch auf ausdrücklichen Aufruf für ein angegebenes, bereits veröffentlichtes MSI. Zuvor prüfte sie bei Änderungen am Installer weiterhin das alte Paket 0.7.1.
 - Die Mindestversion von Rust (1.96) ist im Paket hinterlegt.
+- `image` und `zip` werden nur noch mit den benötigten Funktionen (PNG, Deflate) eingebunden. Dadurch entfallen unter Linux 67 mitgebaute Pakete der Kommandozeilenprogramme und 61 der Desktopanwendung.
