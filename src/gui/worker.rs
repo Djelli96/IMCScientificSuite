@@ -1,5 +1,6 @@
 //! Hintergrund-Threads: Import, Analysen und Exporte blockieren die Oberfläche nicht.
 
+use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -9,6 +10,7 @@ use std::time::Instant;
 use anyhow::anyhow;
 use eframe::egui;
 
+use super::source::SourceInfo;
 use super::state::LoadedData;
 use crate::acceptance::TestReport;
 use crate::data::{Channel, Dataset, TableConfig};
@@ -19,6 +21,7 @@ pub enum Output {
     Results {
         revision: Arc<()>,
         items: Vec<AnalysisOutput>,
+        source: Arc<SourceInfo>,
     },
     Loaded(Box<LoadedData>),
     TableConverted {
@@ -32,8 +35,13 @@ pub enum Output {
         revision: Arc<()>,
         channel: Box<Channel>,
         result: Option<AnalysisOutput>,
+        source: Arc<SourceInfo>,
     },
     Exported(PathBuf),
+    ReportExported {
+        path: PathBuf,
+        version: u64,
+    },
     ReportPreview(String),
     TestEvaluated(Arc<TestReport>),
 }
@@ -45,11 +53,26 @@ pub struct Finished {
     pub seconds: f64,
 }
 
+/// Gleichzeitig laufende Importe: jeder hält die vollständige Messung im Speicher.
+const MAX_IMPORTS: usize = 2;
+
+type Job = Box<dyn FnOnce() -> anyhow::Result<Output> + Send>;
+
+struct QueuedImport {
+    ctx: egui::Context,
+    job_id: u64,
+    title: String,
+    language: Language,
+    job: Job,
+}
+
 pub struct Worker {
     tx: Sender<Finished>,
     rx: Receiver<Finished>,
     pub running: Vec<String>,
     next_job_id: u64,
+    waiting_imports: VecDeque<QueuedImport>,
+    running_imports: Vec<u64>,
 }
 
 impl Default for Worker {
@@ -60,19 +83,60 @@ impl Default for Worker {
             rx,
             running: vec![],
             next_job_id: 0,
+            waiting_imports: VecDeque::new(),
+            running_imports: vec![],
         }
     }
 }
 
 impl Worker {
     pub fn spawn(&mut self, ctx: &egui::Context, title: impl Into<String>, job: impl FnOnce() -> anyhow::Result<Output> + Send + 'static) -> u64 {
+        let job_id = self.take_job_id();
+        self.start(ctx.clone(), job_id, title.into(), Language::current(), Box::new(job));
+        job_id
+    }
+
+    /// Importe laufen nacheinander mit höchstens [`MAX_IMPORTS`] gleichzeitig.
+    pub fn enqueue_import(&mut self, ctx: &egui::Context, title: impl Into<String>, job: impl FnOnce() -> anyhow::Result<Output> + Send + 'static) -> u64 {
+        let job_id = self.take_job_id();
+        self.waiting_imports.push_back(QueuedImport {
+            ctx: ctx.clone(),
+            job_id,
+            title: title.into(),
+            language: Language::current(),
+            job: Box::new(job),
+        });
+        self.start_imports();
+        job_id
+    }
+
+    pub fn waiting_imports(&self) -> usize {
+        self.waiting_imports.len()
+    }
+
+    #[cfg(test)]
+    pub fn skip_job_ids(&mut self, count: u64) {
+        self.next_job_id += count;
+    }
+
+    fn take_job_id(&mut self) -> u64 {
         let job_id = self.next_job_id;
         self.next_job_id = self.next_job_id.wrapping_add(1);
-        let title = title.into();
+        job_id
+    }
+
+    fn start_imports(&mut self) {
+        while self.running_imports.len() < MAX_IMPORTS
+            && let Some(import) = self.waiting_imports.pop_front()
+        {
+            self.running_imports.push(import.job_id);
+            self.start(import.ctx, import.job_id, import.title, import.language, import.job);
+        }
+    }
+
+    fn start(&mut self, ctx: egui::Context, job_id: u64, title: String, language: Language, job: Job) {
         self.running.push(title.clone());
         let tx = self.tx.clone();
-        let ctx = ctx.clone();
-        let language = Language::current();
         std::thread::spawn(move || {
             language.set();
             let t = Instant::now();
@@ -92,7 +156,6 @@ impl Worker {
             });
             ctx.request_repaint();
         });
-        job_id
     }
 
     pub fn poll(&mut self) -> Vec<Finished> {
@@ -101,7 +164,9 @@ impl Worker {
             if let Some(i) = self.running.iter().position(|t| *t == f.title) {
                 self.running.remove(i);
             }
+            self.running_imports.retain(|id| *id != f.job_id);
         }
+        self.start_imports();
         done
     }
 
@@ -114,6 +179,38 @@ impl Worker {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn at_most_two_imports_run_and_the_rest_wait_in_order() {
+        let mut worker = Worker::default();
+        let ctx = egui::Context::default();
+        let (started_tx, started) = channel();
+        let mut release = Vec::new();
+        for number in 0..4 {
+            let (resume, wait) = channel::<()>();
+            let started_tx = started_tx.clone();
+            release.push(resume);
+            let id = worker.enqueue_import(&ctx, format!("import {number}"), move || {
+                started_tx.send(number)?;
+                wait.recv()?;
+                anyhow::bail!("done")
+            });
+            assert_eq!(id, number);
+        }
+        let timeout = Duration::from_secs(5);
+        let mut first = [started.recv_timeout(timeout).unwrap(), started.recv_timeout(timeout).unwrap()];
+        first.sort_unstable();
+        assert_eq!(first, [0, 1]);
+        assert_eq!((worker.running.len(), worker.waiting_imports()), (2, 2));
+        assert!(started.try_recv().is_err());
+        release[1].send(()).unwrap();
+        while worker.waiting_imports() == 2 {
+            worker.poll();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(started.recv_timeout(timeout).unwrap(), 2);
+        assert_eq!((worker.running.len(), worker.waiting_imports()), (2, 1));
+    }
 
     #[test]
     fn pending_jobs_keep_the_language_chosen_when_started() {

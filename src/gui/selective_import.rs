@@ -84,8 +84,8 @@ impl ImportDialog {
                 );
                 if self.use_time_window {
                     ui.horizontal(|ui| {
-                        ui.add(egui::DragValue::new(&mut self.start).prefix(tr!("Von: ", "From: ")).speed(0.001).suffix(" s"));
-                        ui.add(egui::DragValue::new(&mut self.end).prefix(tr!("Bis: ", "To: ")).speed(0.001).suffix(" s"));
+                        ui.add(super::number::drag(&mut self.start).prefix(tr!("Von: ", "From: ")).speed(0.001).suffix(" s"));
+                        ui.add(super::number::drag(&mut self.end).prefix(tr!("Bis: ", "To: ")).speed(0.001).suffix(" s"));
                     });
                 }
                 let selected_rows = || self.rows.iter().zip(&self.selected).filter(|(_, chosen)| **chosen).map(|(row, _)| row);

@@ -5,9 +5,8 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::{Result, anyhow};
-
-use crate::analysis::{Signal, correlation, fatigue, norms, uncertainty};
+use super::source::{AnalysisInput, SourceInfo};
+use crate::analysis::{correlation, fatigue, norms, uncertainty};
 use crate::data::{Dataset, RawTable, TableConfig};
 use crate::dsp::{filter::FilterSpec, window::Window};
 use crate::io::imc::ChannelReport;
@@ -23,22 +22,32 @@ pub struct LoadedData {
     /// Bei CSV/Excel: Rohtabelle, damit die Zeitspalte neu gewählt werden kann
     pub table: Option<Arc<RawTable>>,
     pub table_cfg: TableConfig,
+    /// Reihenfolge der Importaufträge; bestimmt den Platz in der Dateiliste.
+    pub import_id: u64,
+    /// Auswahl und Ergebnisse, solange eine andere Datei angezeigt wird.
+    view: Option<FileView>,
 }
 
 impl LoadedData {
-    /// Decode the bundled example in memory so concurrent sessions cannot
-    /// replace one another's files in the system temp directory.
-    pub fn demo() -> Result<Self> {
-        let (mut ds, reports) = crate::io::imc::read_bytes(&crate::demo::demo_raw())?;
-        ds.source = "Didi_Demo_Pruefstand.raw".into();
-        Ok(Self {
-            path: ds.source.clone(),
+    pub fn new(path: PathBuf, ds: Dataset, reports: Vec<ChannelReport>) -> Self {
+        Self {
+            path,
             ds: Arc::new(ds),
             revision: Arc::new(()),
             reports,
             table: None,
             table_cfg: Default::default(),
-        })
+            import_id: 0,
+            view: None,
+        }
+    }
+
+    /// Decode the bundled example in memory so concurrent sessions cannot
+    /// replace one another's files in the system temp directory.
+    pub fn demo() -> anyhow::Result<Self> {
+        let (mut ds, reports) = crate::io::imc::read_bytes(&crate::demo::demo_raw())?;
+        ds.source = "Didi_Demo_Pruefstand.raw".into();
+        Ok(Self::new(ds.source.clone(), ds, reports))
     }
 
     pub fn extend_channels(&mut self, channels: Vec<crate::data::Channel>) {
@@ -47,6 +56,40 @@ impl LoadedData {
         if !channels.is_empty() {
             Arc::make_mut(&mut self.ds).channels.extend(channels);
         }
+    }
+}
+
+/// Auswertung samt Herkunft; bleibt auch nach dem Schließen der Datei vollständig.
+#[derive(Clone)]
+pub struct ResultItem {
+    pub output: Arc<AnalysisOutput>,
+    pub source: Arc<SourceInfo>,
+}
+
+struct FileView {
+    primary: usize,
+    secondary: usize,
+    checked: Vec<bool>,
+    fs_override_on: bool,
+    fs_override: f64,
+    results: Vec<ResultItem>,
+    results_id: u64,
+}
+
+/// Arbeitsstand, an dem ein fertiger Import erkennt, ob inzwischen weitergearbeitet wurde.
+#[derive(PartialEq)]
+pub struct WorkMark {
+    import_id: Option<u64>,
+    selection: (usize, usize, Vec<bool>, Option<u64>),
+    tab: Tab,
+    results_id: u64,
+    job: Option<u64>,
+}
+
+impl WorkMark {
+    /// Keine laufende Auswertung, deren Ergebnis ein Dateiwechsel verwerfen würde.
+    pub fn is_idle(&self) -> bool {
+        self.job.is_none()
     }
 }
 
@@ -122,6 +165,8 @@ pub struct Params {
     pub waterfall_lines: usize,
     // Filter & Qualität
     pub filter: FilterSpec,
+    /// Fensterlänge der Glättungsfilter, getrennt von der Ordnung der IIR-Filter
+    pub filter_window: usize,
     pub resample_rate_hz: f64,
     pub resample_max_gap_s: f64,
     pub resample_to_reference: bool,
@@ -180,6 +225,28 @@ pub struct Params {
 }
 
 impl Params {
+    pub fn filter_spec(&self) -> FilterSpec {
+        let mut spec = self.filter.clone();
+        if !spec.kind.uses_frequency() {
+            spec.order = self.filter_window;
+        }
+        spec
+    }
+
+    /// Werte in der Einheit bzw. Zeit eines bestimmten Kanals dürfen nicht unbemerkt für
+    /// einen anderen gelten. Liefert, ob etwas zurückgesetzt wurde.
+    fn reset_channel_values(&mut self) -> bool {
+        let changed = self.pulse_limit_range || self.pulse_baseline != 0.0 || self.type_b.iter().any(|entry| entry.half_width != 0.0);
+        self.pulse_limit_range = false;
+        self.pulse_start = 0.0;
+        self.pulse_end = 1.0;
+        self.pulse_baseline = 0.0;
+        for entry in &mut self.type_b {
+            entry.half_width = 0.0;
+        }
+        changed
+    }
+
     pub fn pulse_options(&self) -> crate::analysis::pulse::PulseOptions {
         crate::analysis::pulse::PulseOptions {
             range: self.pulse_limit_range.then_some((self.pulse_start, self.pulse_end)),
@@ -207,6 +274,7 @@ impl Default for Params {
             octave_fraction: 3,
             waterfall_lines: 30,
             filter: FilterSpec::default(),
+            filter_window: 11,
             resample_rate_hz: 1000.0,
             resample_max_gap_s: 0.0,
             resample_to_reference: false,
@@ -282,11 +350,18 @@ pub struct AppState {
     pub tab: Tab,
     pub analysis_tab: Tab,
     pub channel_search: String,
-    pub results: Vec<Arc<AnalysisOutput>>,
+    pub results: Vec<ResultItem>,
+    /// Laufende Auswertung, deren Ergebnis angezeigt werden soll
     pub last_analysis_job: Option<u64>,
-    /// Zähler, damit Diagramm-IDs/Texturen bei neuen Ergebnissen erneuert werden
-    pub result_generation: u64,
-    pub report: Vec<Arc<AnalysisOutput>>,
+    /// Fehler der letzten Auswertung; das vorherige Ergebnis bleibt darunter stehen
+    pub analysis_error: Option<String>,
+    /// Kennung der angezeigten Ergebnisse, damit Diagramm-IDs/Texturen erneuert werden
+    pub results_id: u64,
+    result_count: u64,
+    pub report: Vec<ResultItem>,
+    /// Änderungszähler des Berichts und Stand des letzten Exports
+    report_version: u64,
+    report_saved: u64,
     pub report_preview: Option<String>,
     pub meta: ReportMeta,
     pub include_sources: bool,
@@ -312,8 +387,12 @@ impl Default for AppState {
             channel_search: String::new(),
             results: vec![],
             last_analysis_job: None,
-            result_generation: 0,
+            analysis_error: None,
+            results_id: 0,
+            result_count: 0,
             report: vec![],
+            report_version: 0,
+            report_saved: 0,
             report_preview: None,
             meta: ReportMeta {
                 title: tr!("Messbericht", "Measurement report").into(),
@@ -353,10 +432,56 @@ impl AppState {
     pub fn invalidate_analysis(&mut self) {
         self.results.clear();
         self.last_analysis_job = None;
+        self.analysis_error = None;
+    }
+
+    /// Fehler im Ergebnisbereich und im Protokoll melden.
+    pub fn fail_analysis(&mut self, error: String) {
+        self.log(LogLevel::Error, error.clone());
+        self.analysis_error = Some(error);
+    }
+
+    pub fn report_changed(&mut self) {
+        self.report_version += 1;
+    }
+
+    pub fn report_version(&self) -> u64 {
+        self.report_version
+    }
+
+    pub fn report_exported(&mut self, version: u64) {
+        self.report_saved = version;
+    }
+
+    pub fn report_unsaved(&self) -> bool {
+        !self.report.is_empty() && self.report_version != self.report_saved
+    }
+
+    pub fn work_mark(&self) -> WorkMark {
+        WorkMark {
+            import_id: self.active_data().map(|data| data.import_id),
+            selection: (self.primary, self.secondary, self.checked.clone(), self.fs_override().map(f64::to_bits)),
+            tab: self.tab,
+            results_id: self.results_id,
+            job: self.last_analysis_job,
+        }
+    }
+
+    fn reset_channel_values(&mut self) {
+        if self.p.reset_channel_values() {
+            self.log(
+                LogLevel::Info,
+                tr!(
+                    "Impuls-Zeitfenster, Grundwert und Typ-B-Beiträge wurden zurückgesetzt, da sie nur für den bisherigen Kanal galten.",
+                    "Pulse time window, baseline and Type B contributions were reset because they applied to the previous channel only."
+                ),
+            );
+        }
     }
 
     fn reset_time_axis(&mut self) {
         self.invalidate_analysis();
+        self.reset_channel_values();
         self.reset_sample_rate();
         let view = &mut self.p.curve_view;
         view.a = None;
@@ -373,12 +498,45 @@ impl AppState {
         self.reset_time_axis();
     }
 
+    /// Auswahl, manuelle Abtastrate und Ergebnisse gehören zur Datei und kehren mit ihr zurück.
     pub fn select_file(&mut self, index: usize) {
         if self.active != Some(index) {
+            if let Some(previous) = self.active.and_then(|active| self.files.get_mut(active)) {
+                previous.view = Some(FileView {
+                    primary: self.primary,
+                    secondary: self.secondary,
+                    checked: std::mem::take(&mut self.checked),
+                    fs_override_on: self.fs_override_on,
+                    fs_override: self.fs_override,
+                    results: std::mem::take(&mut self.results),
+                    results_id: self.results_id,
+                });
+            }
             self.active = Some(index);
             self.reset_file_selection();
+            if let Some(view) = self.files[index].view.take() {
+                self.primary = view.primary;
+                self.secondary = view.secondary;
+                self.checked = view.checked;
+                self.fs_override_on = view.fs_override_on;
+                self.fs_override = view.fs_override;
+                self.results = view.results;
+                self.results_id = view.results_id;
+            }
         }
         self.sync_selection();
+    }
+
+    /// Fügt eine geladene Datei in der Reihenfolge der Importaufträge ein.
+    pub fn insert_file(&mut self, data: LoadedData, select: bool) {
+        let index = self.files.partition_point(|file| file.import_id <= data.import_id);
+        self.files.insert(index, data);
+        if let Some(active) = self.active.as_mut().filter(|active| **active >= index) {
+            *active += 1;
+        }
+        if select || self.active.is_none() {
+            self.select_file(index);
+        }
     }
 
     pub fn select_primary(&mut self, index: usize) {
@@ -386,8 +544,12 @@ impl AppState {
             if self.secondary == index {
                 self.secondary = self.primary;
             }
+            // Kanäle mit demselben Zeitraster teilen sich die manuelle Abtastrate.
+            if self.analysis_input().is_none_or(|input| input.manual_rate(index).is_none()) {
+                self.reset_sample_rate();
+            }
             self.primary = index;
-            self.reset_sample_rate();
+            self.reset_channel_values();
             self.invalidate_analysis();
         }
     }
@@ -406,14 +568,17 @@ impl AppState {
 
     pub fn close_file(&mut self, index: usize) {
         self.files.remove(index);
-        self.active = match self.active {
+        match self.active {
             Some(active) if active == index => {
+                self.active = None;
                 self.reset_file_selection();
-                self.files.len().checked_sub(1).map(|last| index.min(last))
+                if let Some(last) = self.files.len().checked_sub(1) {
+                    self.select_file(index.min(last));
+                }
             }
-            Some(active) if active > index => Some(active - 1),
-            active => active,
-        };
+            Some(active) if active > index => self.active = Some(active - 1),
+            _ => {}
+        }
         self.sync_selection();
     }
 
@@ -452,6 +617,7 @@ impl AppState {
         self.checked = channels.iter().map(|channel| checked.contains(&channel.name)).collect();
         if new_primary.is_none() {
             self.reset_sample_rate();
+            self.reset_channel_values();
         }
         self.invalidate_analysis();
         self.sync_selection();
@@ -474,6 +640,7 @@ impl AppState {
             self.reset_time_axis();
         } else {
             apply(&mut self.files[index]);
+            self.files[index].view = None;
         }
         true
     }
@@ -497,47 +664,15 @@ impl AppState {
         (self.fs_override_on && self.fs_override > 0.0).then_some(self.fs_override)
     }
 
-    pub fn signal(&self, idx: usize) -> Result<Signal> {
-        let d = self.active_data().ok_or_else(|| anyhow!(tr!("Keine Datei geladen", "No file loaded")))?;
-        let ch =
-            d.ds.channels
-                .get(idx)
-                .ok_or_else(|| anyhow!(tr!("Kein Kanal ausgewählt", "No channel selected")))?;
-        let rate = if idx == self.primary { self.fs_override() } else { None };
-        let mut signal = Signal::from_channel(ch, rate)?;
-        if let Some(rate) = rate {
-            let note = tr_fmt!("Abtastrate manuell überschrieben: {rate} Hz", "Sample rate manually overridden: {rate} Hz");
-            signal.processing = Some(match signal.processing {
-                Some(processing) => format!("{processing}; {note}"),
-                None => note,
-            });
-        }
-        Ok(signal)
-    }
-
-    pub fn primary_signal(&self) -> Result<Signal> {
-        self.signal(self.primary)
-    }
-
-    pub fn secondary_signal(&self) -> Result<Signal> {
-        anyhow::ensure!(
-            self.secondary != self.primary,
-            tr!(
-                "Bitte einen zweiten, anderen Kanal wählen (linke Leiste)",
-                "Select a different secondary channel in the left panel"
-            )
-        );
-        self.signal(self.secondary)
+    pub fn analysis_input(&self) -> Option<AnalysisInput> {
+        self.active_data()
+            .map(|data| AnalysisInput::new(data.ds.clone(), self.primary, self.fs_override()))
     }
 
     /// Angehakte Kanäle; ohne Auswahl der Hauptkanal.
     pub fn checked_indices(&self) -> Vec<usize> {
         let v: Vec<usize> = self.checked.iter().enumerate().filter(|(_, c)| **c).map(|(i, _)| i).collect();
         if v.is_empty() { vec![self.primary] } else { v }
-    }
-
-    pub fn checked_signals(&self) -> Result<Vec<Signal>> {
-        self.checked_indices().into_iter().map(|i| self.signal(i)).collect()
     }
 
     /// Nach Laden/Wechsel der Datei: Auswahl an Kanalzahl anpassen.
@@ -552,9 +687,17 @@ impl AppState {
         }
     }
 
-    pub fn set_results(&mut self, r: Vec<AnalysisOutput>) {
-        self.results = r.into_iter().map(Arc::new).collect();
-        self.result_generation += 1;
+    pub fn set_results(&mut self, outputs: Vec<AnalysisOutput>, source: &Arc<SourceInfo>) {
+        self.results = outputs
+            .into_iter()
+            .map(|output| ResultItem {
+                output: Arc::new(output),
+                source: source.clone(),
+            })
+            .collect();
+        self.result_count += 1;
+        self.results_id = self.result_count;
+        self.analysis_error = None;
     }
 }
 
@@ -564,9 +707,9 @@ mod tests {
     use crate::data::{Channel, XAxis};
 
     fn file_with_channel(name: &str) -> LoadedData {
-        LoadedData {
-            path: name.into(),
-            ds: Arc::new(Dataset {
+        LoadedData::new(
+            name.into(),
+            Dataset {
                 channels: vec![Channel {
                     name: name.into(),
                     unit: "V".into(),
@@ -579,12 +722,17 @@ mod tests {
                     metadata: Default::default(),
                 }],
                 ..Default::default()
-            }),
-            revision: Arc::new(()),
-            reports: vec![],
-            table: None,
-            table_cfg: Default::default(),
-        }
+            },
+            vec![],
+        )
+    }
+
+    fn show_result(state: &mut AppState, channel: &str) {
+        let data = state.active_data().unwrap();
+        let context = crate::gui::source::AnalysisContext::new(data, state.analysis_input().unwrap(), &[state.primary], vec![]);
+        let mut outputs = vec![AnalysisOutput::new("Test", "Peak", channel)];
+        let source = context.document(&mut outputs);
+        state.set_results(outputs, &source);
     }
 
     #[test]
@@ -645,7 +793,7 @@ mod tests {
             channel_search: "B".into(),
             ..Default::default()
         };
-        state.set_results(vec![AnalysisOutput::new("Test", "Peak", "B")]);
+        show_result(&mut state, "B");
         state.report = state.results.clone();
         state.p.curve_view.a = Some(0.75);
         state.p.curve_view.next_b = true;
@@ -659,10 +807,10 @@ mod tests {
         assert!(state.last_analysis_job.is_none());
         assert!(state.channel_search.is_empty());
         assert!(state.p.curve_view.a.is_none() && !state.p.curve_view.next_b);
-        assert_eq!(state.report[0].channel, "B");
+        assert_eq!(state.report[0].output.channel, "B");
 
         state.files.push(file_with_channel("D"));
-        state.set_results(vec![AnalysisOutput::new("Test", "Peak", "C")]);
+        show_result(&mut state, "C");
         state.p.curve_view.b = Some(0.5);
         state.select_file(1);
         assert!(state.results.is_empty());
@@ -687,13 +835,14 @@ mod tests {
         state.sync_selection();
         state.select_secondary(2);
         assert_eq!(state.fs_override(), Some(42.0));
-        state.set_results(vec![AnalysisOutput::new("Test", "Peak", "A")]);
+        show_result(&mut state, "A");
         state.last_analysis_job = Some(17);
         state.select_secondary(0);
         state.sync_selection();
         assert_eq!((state.primary, state.secondary), (2, 0));
         assert_eq!(state.checked_indices(), [2]);
-        assert!(state.fs_override().is_none());
+        // All three channels share one time grid, so the manual rate still applies.
+        assert_eq!(state.fs_override(), Some(42.0));
         assert!(state.results.is_empty());
         assert!(state.last_analysis_job.is_none());
         state.checked = vec![true, true, false];
@@ -705,26 +854,119 @@ mod tests {
     }
 
     #[test]
-    fn manual_sample_rate_is_scoped_to_the_current_channel_and_file() {
+    fn manual_sample_rate_covers_the_shared_time_grid_and_ends_with_it() {
         let mut file = file_with_channel("A");
-        Arc::make_mut(&mut file.ds).channels.push(file_with_channel("B").ds.channels[0].clone());
+        let mut slow = file_with_channel("langsam").ds.channels[0].clone();
+        slow.x = XAxis::Uniform { dx: 10.0, x0: 0.0 };
+        file.extend_channels(vec![file_with_channel("B").ds.channels[0].clone(), slow]);
+        let mut state = AppState {
+            files: vec![file, file_with_channel("C")],
+            active: Some(0),
+            fs_override_on: true,
+            fs_override: 23.0,
+            ..Default::default()
+        };
+        let input = state.analysis_input().unwrap();
+        for index in [0, 1] {
+            let signal = input.signal(index).unwrap();
+            assert_eq!(signal.fs, 23.0);
+            assert!(signal.processing.unwrap().contains("23"));
+        }
+        assert_eq!(input.signal(2).unwrap().fs, 0.1);
+        state.select_primary(1);
+        assert_eq!(state.fs_override(), Some(23.0));
+        state.select_primary(2);
+        assert_eq!(state.fs_override(), None);
+        state.fs_override_on = true;
+        state.select_file(1);
+        assert_eq!(state.fs_override(), None);
+    }
+
+    #[test]
+    fn values_for_one_channel_do_not_reach_another_channel_or_file() {
+        let set = |state: &mut AppState| {
+            state.p.pulse_limit_range = true;
+            (state.p.pulse_start, state.p.pulse_end, state.p.pulse_baseline) = (0.2, 0.4, 3.0);
+            state.p.type_b[0].half_width = 0.5;
+        };
+        let assert_reset = |state: &AppState| {
+            let options = state.p.pulse_options();
+            assert!(options.range.is_none() && options.baseline == 0.0);
+            assert_eq!(state.p.type_b.len(), 1);
+            assert_eq!(state.p.type_b[0].half_width, 0.0);
+            assert!(state.log.last().unwrap().text.contains("zurückgesetzt"));
+        };
+        let mut file = file_with_channel("A");
+        file.extend_channels(vec![file_with_channel("B").ds.channels[0].clone()]);
         let mut state = AppState {
             files: vec![file, file_with_channel("C")],
             active: Some(0),
             ..Default::default()
         };
-        state.fs_override_on = true;
-        state.fs_override = 23.0;
-        let primary = state.primary_signal().unwrap();
-        assert_eq!(primary.fs, 23.0);
-        assert!(primary.processing.unwrap().contains("23"));
-        assert_eq!(state.secondary_signal().unwrap().fs, 1.0);
+        set(&mut state);
+        state.select_secondary(1);
+        state.select_file(0);
+        assert!(state.p.pulse_options().range.is_some());
         state.select_primary(1);
-        assert_eq!(state.fs_override(), None);
-        assert_eq!(state.primary_signal().unwrap().fs, 1.0);
-        state.fs_override_on = true;
+        assert_reset(&state);
+        set(&mut state);
         state.select_file(1);
-        assert_eq!(state.fs_override(), None);
+        assert_reset(&state);
+        set(&mut state);
+        state.close_file(1);
+        assert_reset(&state);
+    }
+
+    #[test]
+    fn selection_and_results_return_with_their_file() {
+        let mut file = file_with_channel("A");
+        file.extend_channels(vec![file_with_channel("B").ds.channels[0].clone()]);
+        let mut state = AppState {
+            files: vec![file],
+            active: Some(0),
+            ..Default::default()
+        };
+        state.sync_selection();
+        state.select_primary(1);
+        state.checked = vec![true, true];
+        show_result(&mut state, "B");
+        let shown = state.results_id;
+        let mut other = file_with_channel("C");
+        other.import_id = 1;
+        state.insert_file(other, true);
+        assert_eq!((state.active, state.primary, state.results.len()), (Some(1), 0, 0));
+        show_result(&mut state, "C");
+        assert_ne!(state.results_id, shown);
+        state.close_file(1);
+        assert_eq!((state.active, state.primary, state.results_id), (Some(0), 1, shown));
+        assert_eq!(state.checked, [true, true]);
+        assert_eq!(state.results[0].output.channel, "B");
+    }
+
+    #[test]
+    fn files_keep_the_order_in_which_they_were_opened() {
+        let mut state = AppState::default();
+        for id in [2, 0, 3, 1] {
+            let mut file = file_with_channel(&id.to_string());
+            file.import_id = id;
+            state.insert_file(file, false);
+        }
+        let order: Vec<_> = state.files.iter().map(|file| file.import_id).collect();
+        assert_eq!(order, [0, 1, 2, 3]);
+        assert_eq!(state.channel_names(), ["2"]);
+    }
+
+    #[test]
+    fn filter_order_and_window_length_are_independent() {
+        let mut params = Params {
+            filter_window: 101,
+            ..Default::default()
+        };
+        assert_eq!(params.filter_spec().order, 4);
+        params.filter.kind = crate::dsp::filter::FilterKind::MovingAverage;
+        assert_eq!(params.filter_spec().order, 101);
+        params.filter.kind = crate::dsp::filter::FilterKind::ButterLowpass;
+        assert_eq!(params.filter_spec().order, 4);
     }
 
     #[test]
@@ -762,7 +1004,7 @@ mod tests {
         let config = state.files[0].table_cfg.clone();
         let mut dataset = (*state.files[0].ds).clone();
         dataset.channels.reverse();
-        state.set_results(vec![AnalysisOutput::new("Test", "Peak", "B")]);
+        show_result(&mut state, "B");
         state.last_analysis_job = Some(19);
         state.p.curve_view.a = Some(1.0);
         assert!(state.apply_table(&original, &config, dataset.clone()));

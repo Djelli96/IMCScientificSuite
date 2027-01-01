@@ -17,7 +17,8 @@ use anyhow::{Context as _, Result};
 use eframe::egui;
 
 use super::app::App;
-use super::state::{LoadedData, Tab};
+use super::source::AnalysisContext;
+use super::state::{LoadedData, ResultItem, Tab};
 use crate::analysis::vibration::{BearingGeometry, SpeedSource};
 use crate::analysis::{Signal, electrical, fatigue, frequency, norms, statistics, timefreq, vibration};
 use crate::data::align_pair_with_time;
@@ -84,9 +85,22 @@ fn pair(app: &App, a: &str, b: &str) -> Result<(Signal, Signal)> {
     Ok((mk(ca, va), mk(cb, vb)))
 }
 
-fn show(app: &mut App, tab: Tab, results: Vec<AnalysisOutput>) {
+/// Herkunft für direkt berechnete Ergebnisse, bezogen auf die aktuelle Kanalauswahl.
+fn context(app: &App) -> Option<AnalysisContext> {
+    Some(AnalysisContext::new(
+        app.state.active_data()?,
+        app.state.analysis_input()?,
+        &[app.state.primary],
+        vec![],
+    ))
+}
+
+fn show(app: &mut App, tab: Tab, mut results: Vec<AnalysisOutput>) {
+    let Some(source) = context(app).map(|context| context.document(&mut results)) else {
+        return;
+    };
     app.state.tab = tab;
-    app.state.set_results(results);
+    app.state.set_results(results, &source);
     app.textures.clear();
 }
 
@@ -157,6 +171,7 @@ fn prepare(app: &mut App, step: usize) -> Result<()> {
                 .into_iter()
                 .collect::<Result<Vec<_>>>()?;
             let (u, i) = pair(app, "Spannung L1", "Strom L1")?;
+            let source = context(app).context("keine Datei")?.document(&mut []);
             app.state.report = vec![
                 statistics::statistics_table(&sigs),
                 norms::iso_10816(&acc, norms::MachineClass::Iso10816_3Group2Rigid, 10.0)?,
@@ -173,7 +188,10 @@ fn prepare(app: &mut App, step: usize) -> Result<()> {
                 fatigue::rainflow_analysis(&sig(app, "Dehnung DMS1")?, 32, Some(app.state.p.sn)),
             ]
             .into_iter()
-            .map(Arc::new)
+            .map(|output| ResultItem {
+                output: Arc::new(output),
+                source: source.clone(),
+            })
             .collect();
             let m = &mut app.state.meta;
             m.title = tr!("Prüfstandsmessung Lager 6205", "Test bench measurements for bearing 6205").into();
@@ -233,6 +251,7 @@ pub fn tick(app: &mut App, ctx: &egui::Context) {
             sc.frames = 0;
         }
     } else if sc.step >= SHOTS.len() {
+        app.close_confirmed = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         return;
     } else if sc.frames == 0 {
