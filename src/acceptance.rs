@@ -3,12 +3,13 @@
 use std::{
     collections::BTreeSet,
     fs::{self, File, OpenOptions},
-    io::{BufReader, Write},
+    io::{BufReader, Read, Write},
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::{
     APP_VERSION,
@@ -17,6 +18,7 @@ use crate::{
         quantity::{Quantity, classify},
     },
     data::{Channel, Dataset, XAxis},
+    dsp::decimate_minmax,
     io::{self, Loaded, export},
 };
 
@@ -224,6 +226,10 @@ pub struct TestReport {
     pub import_notes: Vec<String>,
     pub import_warnings: Vec<String>,
     pub reason: Option<String>,
+    /// Trigger or start time as stored in the recording.
+    pub trigger_time: Option<String>,
+    /// Fingerprint of the evaluated file; absent if it could not be read.
+    pub recording_sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -235,6 +241,20 @@ pub struct ChannelResult {
     pub checks: Vec<LimitCheck>,
     pub verdict: Verdict,
     pub reason: Option<String>,
+    pub sample_rate_hz: Option<f64>,
+    pub samples: Option<usize>,
+    /// Evaluated signal for the printed report; not part of the JSON record.
+    #[serde(skip)]
+    pub curve: Option<Curve>,
+}
+
+/// Peak-preserving excerpts of the evaluated channel, in recorded units.
+#[derive(Clone, Debug)]
+pub struct Curve {
+    /// Recorded samples in and next to the evaluated time window.
+    pub overview: (Vec<f64>, Vec<f64>),
+    /// The pulse alone if it is too narrow to see in the overview.
+    pub pulse: Option<(Vec<f64>, Vec<f64>)>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -293,6 +313,8 @@ pub fn evaluate(profile: &TestProfile, source: &Path) -> Result<TestReport> {
         import_notes: Vec::new(),
         import_warnings: Vec::new(),
         reason: None,
+        trigger_time: None,
+        recording_sha256: sha256(source).ok(),
     };
     let dataset = match load_recording(source) {
         Ok(dataset) => dataset,
@@ -310,6 +332,7 @@ pub fn evaluate(profile: &TestProfile, source: &Path) -> Result<TestReport> {
     };
     report.channels = profile.channels.iter().map(|settings| evaluate_channel(&dataset, settings)).collect();
     report.verdict = combined_verdict(report.channels.iter().map(|channel| channel.verdict));
+    report.trigger_time = dataset.trigger_time;
     report.import_notes = dataset.notes;
     report.import_warnings = dataset.metadata.import_warnings;
     if !profile.allow_import_warnings && !report.import_warnings.is_empty() {
@@ -317,6 +340,25 @@ pub fn evaluate(profile: &TestProfile, source: &Path) -> Result<TestReport> {
         report.reason = Some("The input has import warnings; review them before relying on its measurements".into());
     }
     Ok(report)
+}
+
+fn sha256(path: &Path) -> std::io::Result<String> {
+    use std::fmt::Write as _;
+
+    let mut file = File::open(path)?;
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hash.update(&buffer[..count]);
+    }
+    Ok(hash.finalize().iter().fold(String::new(), |mut text, byte| {
+        let _ = write!(text, "{byte:02x}");
+        text
+    }))
 }
 
 /// Load a recording for both single-channel and profile checks. Never infer
@@ -343,7 +385,48 @@ fn evaluate_channel(dataset: &Dataset, settings: &ChannelProfile) -> ChannelResu
     if matches.next().is_some() {
         return channel_result(settings, None, Err(anyhow::anyhow!("More than one input channel has this exact name")));
     }
-    channel_result(settings, Some(channel.unit.clone()), observe(channel, settings))
+    let mut result = channel_result(settings, Some(channel.unit.clone()), observe(channel, settings));
+    result.sample_rate_hz = channel.sample_rate().filter(|rate| rate.is_finite());
+    result.samples = Some(channel.len());
+    result.curve = curve(channel, settings, result.measured.as_ref());
+    result
+}
+
+fn curve(channel: &Channel, settings: &ChannelProfile, measured: Option<&Observation>) -> Option<Curve> {
+    if !channel.x_is_time || channel.len() < 2 {
+        return None;
+    }
+    let (start, end) = (channel.x_at(0), channel.x_at(channel.len() - 1));
+    let (start, end) = settings.time_window_s.map_or((start, end), |[a, b]| {
+        let margin = (b - a) * 0.1;
+        (a - margin, b + margin)
+    });
+    let excerpt = |from: f64, to: f64, points: usize| {
+        let (mut x, mut y) = (Vec::new(), Vec::new());
+        for (i, &value) in channel.values.iter().enumerate() {
+            let t = channel.x_at(i);
+            if t < from || t > to {
+                continue;
+            }
+            // Do not bridge acquisition blocks with a line.
+            if !x.is_empty() && channel.metadata.segments.iter().any(|segment| segment.start == i) {
+                x.push(t);
+                y.push(f64::NAN);
+            }
+            x.push(t);
+            y.push(value);
+        }
+        decimate_minmax(&x, &y, points)
+    };
+    let overview = excerpt(start, end, 4000);
+    if !overview.1.iter().any(|v| v.is_finite()) {
+        return None;
+    }
+    let pulse = measured
+        .and_then(|m| m.left_crossing_s.zip(m.right_crossing_s))
+        .filter(|(left, right)| right > left && right - left < 0.2 * (end - start))
+        .map(|(left, right)| excerpt(left - (right - left), right + (right - left), 2000));
+    Some(Curve { overview, pulse })
 }
 
 fn channel_result(settings: &ChannelProfile, unit: Option<String>, observation: Result<(Observation, Option<String>)>) -> ChannelResult {
@@ -387,6 +470,9 @@ fn channel_result(settings: &ChannelProfile, unit: Option<String>, observation: 
             (verdict == Verdict::Inconclusive)
                 .then(|| "Required measurements are unavailable (for example, both pulse flanks are needed for width and integrals)".into())
         }),
+        sample_rate_hz: None,
+        samples: None,
+        curve: None,
     }
 }
 
