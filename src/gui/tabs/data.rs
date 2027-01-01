@@ -2,7 +2,7 @@
 mod acquisition;
 
 use crate::data::{Channel, Dataset};
-use crate::gui::{app::App, curve, state::LogLevel, worker::Output};
+use crate::gui::{app::App, curve, number, state::LogLevel, worker::Output};
 use crate::io::export::{self, ExportOptions};
 use crate::report::fmt_num;
 use eframe::egui;
@@ -29,11 +29,13 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             let ds = app.state.files[active].ds.clone();
-            app.curve_cache.select_dataset(&ds);
+            let plot_group = app.state.files[active].import_id;
+            app.curve_cache.select(&app.state.files[active].revision);
             ui.horizontal(|ui| {
                 ui.heading(app.state.files[active].path.file_name().unwrap_or_default().to_string_lossy());
                 ui.weak(format!("{} · {} {}", ds.format, ds.channels.len(), tr!("Kanäle", "channels")));
             });
+            import_warnings(ui, &ds.metadata.import_warnings);
             let p = &mut app.state.p;
             curve::toolbar(ui, &mut p.curve_view, &mut p.show_measured_peak, &mut p.peak_in_view);
             ui.add_space(6.0);
@@ -43,11 +45,11 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                 let Some(ch) = ds.channels.get(i) else {
                     continue;
                 };
-                let plot_channel = (ch, app.curve_cache.points(i, ch));
+                let plot_channel = (i, ch);
                 if app.state.p.curve_view.overlay
                     && let Some(group) = groups
                         .iter_mut()
-                        .find(|g| g[0].0.unit == ch.unit && g[0].0.x_unit == ch.x_unit && g[0].0.x_is_time == ch.x_is_time)
+                        .find(|g| g[0].1.unit == ch.unit && g[0].1.x_unit == ch.x_unit && g[0].1.x_is_time == ch.x_is_time)
                 {
                     group.push(plot_channel);
                 } else {
@@ -59,15 +61,16 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             } else {
                 290.0
             };
-            for (i, channels) in groups.iter().enumerate() {
+            for channels in &groups {
                 ui.horizontal(|ui| {
-                    ui.strong(channels.iter().map(|(channel, _)| channel.name.as_str()).collect::<Vec<_>>().join(" · "));
+                    ui.strong(channels.iter().map(|(_, channel)| channel.name.as_str()).collect::<Vec<_>>().join(" · "));
                 });
                 let p = &mut app.state.p;
                 curve::show(
                     ui,
+                    &mut app.curve_cache,
                     channels,
-                    &format!("curve-{active}-{i}-{}", channels[0].0.name),
+                    &format!("curve-{plot_group}-{}", channels[0].0),
                     &mut p.curve_view,
                     p.show_measured_peak,
                     p.peak_in_view,
@@ -161,7 +164,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                                     }
                                 });
                         } else {
-                            ui.add(egui::DragValue::new(&mut cfg.fallback_rate).range(0.001..=1e9).suffix(" Hz"));
+                            ui.add(number::drag(&mut cfg.fallback_rate).range(0.001..=1e9).suffix(" Hz"));
                         }
                         convert = ui.button(tr!("Übernehmen", "Apply")).clicked();
                     });
@@ -295,6 +298,53 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                 app.state.remove_derived_channels();
             }
         });
+}
+
+/// Warnungen wie fehlende Skalierung oder abgeschnittene Daten stehen sichtbar über den Kurven.
+fn import_warnings(ui: &mut egui::Ui, warnings: &[String]) {
+    const SHOWN: usize = 3;
+    if warnings.is_empty() {
+        return;
+    }
+    let color = ui.visuals().warn_fg_color;
+    egui::Frame::new()
+        .stroke(egui::Stroke::new(1.0, color))
+        .corner_radius(4.0)
+        .inner_margin(6.0)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.colored_label(
+                color,
+                if warnings.len() == 1 {
+                    tr!(
+                        "⚠ 1 Importwarnung – Messwerte vor der Auswertung prüfen",
+                        "⚠ 1 import warning – check the samples before analysis"
+                    )
+                    .to_string()
+                } else {
+                    tr_fmt!(
+                        "⚠ {} Importwarnungen – Messwerte vor der Auswertung prüfen",
+                        "⚠ {} import warnings – check the samples before analysis",
+                        warnings.len()
+                    )
+                },
+            );
+            for warning in warnings.iter().take(SHOWN) {
+                ui.label(warning);
+            }
+            if warnings.len() > SHOWN {
+                egui::CollapsingHeader::new(tr_fmt!("{} weitere", "{} more", warnings.len() - SHOWN))
+                    .id_salt("import-warnings")
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical().id_salt("import-warning-rows").max_height(160.0).show(ui, |ui| {
+                            for warning in &warnings[SHOWN..] {
+                                ui.label(warning);
+                            }
+                        });
+                    });
+            }
+        });
+    ui.add_space(4.0);
 }
 
 fn export_controls(ui: &mut egui::Ui, app: &mut App, ds: &Arc<Dataset>) {

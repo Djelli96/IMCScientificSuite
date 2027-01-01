@@ -3,9 +3,11 @@
 
 use eframe::egui;
 
-use super::{combo, log_err, run_tip, section};
+use super::{channel_pair, combo, log_err, run_tip, section};
 use crate::analysis::correlation::{self, Method};
+use crate::data::Channel;
 use crate::gui::app::App;
+use crate::gui::source::parameter;
 
 pub fn params(ui: &mut egui::Ui, app: &mut App) {
     ui.horizontal_wrapped(|ui| {
@@ -47,8 +49,14 @@ pub fn params(ui: &mut egui::Ui, app: &mut App) {
             tr!("Kreuzkorrelation für links/rechts-Sensorpaare, sofern die Kanäle so heißen", "Cross-correlation for left/right sensor pairs if the channels have these names"),
         ) && let Some(ds) = app.state.dataset()
         {
-            app.analyze(tr!("Standardpaare", "Default pairs"), move || {
-                let (mut outs, problems) = correlation::standard_pairs(&ds, &[("xl", "xr"), ("yl", "yr"), ("zl", "zr")]);
+            const PAIRS: [(&str, &str); 3] = [("xl", "xr"), ("yl", "yr"), ("zl", "zr")];
+            let is_used = |channel: &Channel| {
+                let name = channel.name.trim().to_lowercase();
+                PAIRS.iter().any(|(left, right)| name == *left || name == *right)
+            };
+            let used: Vec<_> = (0..ds.channels.len()).filter(|&i| is_used(&ds.channels[i])).collect();
+            app.analyze(tr!("Standardpaare", "Default pairs"), &used, vec![], move |input| {
+                let (mut outs, problems) = correlation::standard_pairs(&*input.dataset(is_used)?, &PAIRS);
                 if outs.is_empty() {
                     anyhow::bail!("{}", tr_fmt!("Keine Standardpaare auswertbar: {}", "No default pairs could be analyzed: {}", problems.join("; ")));
                 }
@@ -95,28 +103,18 @@ fn matrix_action(app: &mut App) {
     }
     let names: Vec<String> = idx.iter().filter_map(|&i| ds.channels.get(i).map(|c| c.name.clone())).collect();
     let m = app.state.p.corr_method;
-    app.analyze(tr!("Korrelationsmatrix", "Correlation matrix"), move || {
-        Ok(vec![correlation::matrix(&ds, &names, m)])
+    let settings = vec![parameter(tr!("Verfahren", "Method"), m.name(), "")];
+    app.analyze(tr!("Korrelationsmatrix", "Correlation matrix"), &idx, settings, move |input| {
+        let data = input.dataset(|channel| names.contains(&channel.name))?;
+        Ok(vec![correlation::matrix(&data, &names, m)])
     });
 }
 
 fn cross_action(app: &mut App) {
-    let Some(ds) = app.state.dataset() else { return };
-    let (a, b) = (app.state.primary, app.state.secondary);
-    if a == b {
-        log_err(
-            app,
-            anyhow::anyhow!(tr!(
-                "Bitte links einen anderen Zweitkanal wählen",
-                "Select a different secondary channel on the left"
-            )),
-        );
-        return;
-    }
-    let (Some(na), Some(nb)) = (ds.channels.get(a).map(|c| c.name.clone()), ds.channels.get(b).map(|c| c.name.clone())) else {
-        return;
-    };
-    app.analyze(tr!("Kreuzkorrelation", "Cross-correlation"), move || {
-        Ok(vec![correlation::cross(&ds, &na, &nb)?])
+    let Some((a, b)) = channel_pair(app) else { return };
+    app.analyze(tr!("Kreuzkorrelation", "Cross-correlation"), &[a, b], vec![], move |input| {
+        let (first, second) = (&input.recorded(a)?.name, &input.recorded(b)?.name);
+        let data = input.dataset(|channel| channel.name == *first || channel.name == *second)?;
+        Ok(vec![correlation::cross(&data, first, second)?])
     });
 }

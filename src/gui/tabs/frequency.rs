@@ -3,10 +3,11 @@
 
 use eframe::egui;
 
-use super::{combo, int, log_err, num, primary, run_tip, section};
+use super::{channel_pair, combo, int, log_err, num, run_tip, section};
 use crate::analysis::{frequency, spectral_transfer, timefreq};
 use crate::dsp::window::Window;
 use crate::gui::app::App;
+use crate::gui::source::parameter;
 
 const SEGMENTS: [usize; 14] = [8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536];
 const MAX_TIME_FREQUENCY_SEGMENT: usize = 16384;
@@ -57,9 +58,8 @@ pub fn params(ui: &mut egui::Ui, app: &mut App) {
             ),
         ) {
             let (w, n) = (app.state.p.window, app.state.p.n_harmonics);
-            if let Some(s) = primary(app) {
-                app.analyze("FFT", move || Ok(vec![frequency::fft_analysis(&s, w, n)?]));
-            }
+            let settings = vec![parameter(tr!("Fenster", "Window"), w.name(), ""), parameter(tr!("Harmonische", "Harmonics"), n, "")];
+            app.analyze_primary("FFT", settings, move |s| Ok(vec![frequency::fft_analysis(&s, w, n)?]));
         }
     });
     ui.horizontal_wrapped(|ui| {
@@ -81,9 +81,12 @@ pub fn params(ui: &mut egui::Ui, app: &mut App) {
             ),
         ) {
             let (n, w, overlap) = (app.state.p.nperseg, app.state.p.window, app.state.p.overlap_pct);
-            if let Some(s) = primary(app) {
-                app.analyze("PSD", move || Ok(vec![frequency::psd_analysis_with_overlap(&s, n, w, overlap)]));
-            }
+            let settings = vec![
+                parameter(tr!("Fenster", "Window"), w.name(), ""),
+                parameter(tr!("Segmentlänge (gewählt)", "Segment length (selected)"), n, tr!("Werte", "Samples")),
+                parameter(tr!("Überlappung (gewählt)", "Overlap (selected)"), overlap, "%"),
+            ];
+            app.analyze_primary("PSD", settings, move |s| Ok(vec![frequency::psd_analysis_with_overlap(&s, n, w, overlap)]));
         }
     });
     ui.horizontal_wrapped(|ui| {
@@ -106,9 +109,11 @@ pub fn params(ui: &mut egui::Ui, app: &mut App) {
             ),
         ) {
             let (n, o) = (app.state.p.time_frequency_nperseg.min(MAX_TIME_FREQUENCY_SEGMENT), app.state.p.overlap_pct);
-            if let Some(s) = primary(app) {
-                app.analyze(tr!("Spektrogramm", "Spectrogram"), move || Ok(vec![timefreq::spectrogram(&s, n, o)]));
-            }
+            let settings = vec![
+                parameter(tr!("Segmentlänge (gewählt)", "Segment length (selected)"), n, tr!("Werte", "Samples")),
+                parameter(tr!("Überlappung (gewählt)", "Overlap (selected)"), o, "%"),
+            ];
+            app.analyze_primary(tr!("Spektrogramm", "Spectrogram"), settings, move |s| Ok(vec![timefreq::spectrogram(&s, n, o)]));
         }
         if run_tip(
             ui,
@@ -116,9 +121,12 @@ pub fn params(ui: &mut egui::Ui, app: &mut App) {
             tr!("Kurzzeit-Fourier-Transformation (Betrag)", "Short-time Fourier transform (magnitude)"),
         ) {
             let n = app.state.p.time_frequency_nperseg.min(MAX_TIME_FREQUENCY_SEGMENT);
-            if let Some(s) = primary(app) {
-                app.analyze("STFT", move || Ok(vec![timefreq::stft(&s, n)]));
-            }
+            let settings = vec![parameter(
+                tr!("Segmentlänge (gewählt)", "Segment length (selected)"),
+                n,
+                tr!("Werte", "Samples"),
+            )];
+            app.analyze_primary("STFT", settings, move |s| Ok(vec![timefreq::stft(&s, n)]));
         }
     });
     ui.horizontal_wrapped(|ui| {
@@ -127,8 +135,8 @@ pub fn params(ui: &mut egui::Ui, app: &mut App) {
             ui,
             tr!("Frequenzgang H1 und Kohärenz", "H1 frequency response and coherence"),
             tr!(
-                "Hauptkanal = Eingang, Zweitkanal = Ausgang. Verwendet das Fenster aus Spektrum sowie Segmentlänge und Überlappung aus Leistungsdichte. Nur gemeinsame Originalsamples, ohne Resampling oder manuelle Abtastrate.",
-                "Primary = input, secondary = output. Uses the Spectrum window and the Power spectral density segment length and overlap. Uses coincident recorded samples only, without resampling or manual sample rate.",
+                "Hauptkanal = Eingang, Zweitkanal = Ausgang. Verwendet das Fenster aus Spektrum sowie Segmentlänge und Überlappung aus Leistungsdichte. Nur gemeinsame Originalsamples, ohne Resampling.",
+                "Primary = input, secondary = output. Uses the Spectrum window and the Power spectral density segment length and overlap. Uses coincident recorded samples only, without resampling.",
             ),
         ) {
             run_transfer(app);
@@ -153,9 +161,10 @@ pub fn params(ui: &mut egui::Ui, app: &mut App) {
         ) {
             match parse_edges(&app.state.p.band_edges) {
                 Ok(edges) => {
-                    if let Some(s) = primary(app) {
-                        app.analyze(tr!("Bandleistung", "Band power"), move || Ok(vec![frequency::band_power(&s, &edges)]));
-                    }
+                    let settings = vec![parameter(tr!("Bandgrenzen", "Band edges"), app.state.p.band_edges.trim(), "Hz")];
+                    app.analyze_primary(tr!("Bandleistung", "Band power"), settings, move |s| {
+                        Ok(vec![frequency::band_power(&s, &edges)])
+                    });
                 }
                 Err(e) => log_err(app, e),
             }
@@ -184,9 +193,9 @@ pub fn params(ui: &mut egui::Ui, app: &mut App) {
             ),
         ) {
             let f = app.state.p.octave_fraction;
-            if let Some(s) = primary(app) {
-                app.analyze(tr!("Oktavspektrum", "Octave spectrum"), move || Ok(vec![frequency::octave_spectrum(&s, f)?]));
-            }
+            app.analyze_primary(tr!("Oktavspektrum", "Octave spectrum"), vec![], move |s| {
+                Ok(vec![frequency::octave_spectrum(&s, f)?])
+            });
         }
     });
     ui.horizontal_wrapped(|ui| {
@@ -201,9 +210,11 @@ pub fn params(ui: &mut egui::Ui, app: &mut App) {
             ),
         ) {
             let (n, l) = (app.state.p.nperseg, app.state.p.waterfall_lines);
-            if let Some(s) = primary(app) {
-                app.analyze(tr!("Wasserfall", "Waterfall"), move || Ok(vec![timefreq::waterfall(&s, n, l)]));
-            }
+            let settings = vec![
+                parameter(tr!("Segmentlänge (gewählt)", "Segment length (selected)"), n, tr!("Werte", "Samples")),
+                parameter(tr!("Wasserfall-Linien (höchstens)", "Waterfall traces (maximum)"), l, ""),
+            ];
+            app.analyze_primary(tr!("Wasserfall", "Waterfall"), settings, move |s| Ok(vec![timefreq::waterfall(&s, n, l)]));
         }
         if run_tip(
             ui,
@@ -212,35 +223,25 @@ pub fn params(ui: &mut egui::Ui, app: &mut App) {
                 "Kontinuierliche Wavelet-Transformation (Morlet) – gut für kurze, transiente Ereignisse",
                 "Continuous Morlet wavelet transform for short, transient events"
             ),
-        ) && let Some(s) = primary(app)
-        {
-            app.analyze("Wavelet", move || Ok(vec![timefreq::wavelet(&s)]));
+        ) {
+            app.analyze_primary("Wavelet", vec![], |s| Ok(vec![timefreq::wavelet(&s)]));
         }
     });
 }
 
 fn run_transfer(app: &mut App) {
-    let Some(data) = app.state.active_data() else { return };
-    let input = app.state.primary;
-    let output = app.state.secondary;
-    if input == output || output >= data.ds.channels.len() || input >= data.ds.channels.len() {
-        log_err(
-            app,
-            anyhow::anyhow!(tr!(
-                "Wähle links zwei verschiedene Kanäle (Hauptkanal = Eingang, Zweitkanal = Ausgang).",
-                "Select two different channels on the left (primary = input, secondary = output)."
-            )),
-        );
-        return;
-    }
-    let data = data.ds.clone();
+    let Some((input, output)) = channel_pair(app) else { return };
     let settings = spectral_transfer::Settings {
         window: app.state.p.window,
         segment_len: app.state.p.nperseg,
         overlap_pct: app.state.p.overlap_pct,
     };
-    app.analyze(tr!("Frequenzgang H1", "H1 frequency response"), move || {
-        Ok(vec![spectral_transfer::analysis(&data.channels[input], &data.channels[output], settings)?])
+    app.analyze(tr!("Frequenzgang H1", "H1 frequency response"), &[input, output], vec![], move |channels| {
+        Ok(vec![spectral_transfer::analysis(
+            channels.channel(input)?.as_ref(),
+            channels.channel(output)?.as_ref(),
+            settings,
+        )?])
     });
 }
 

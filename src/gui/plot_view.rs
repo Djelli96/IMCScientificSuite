@@ -6,18 +6,84 @@ use std::collections::HashMap;
 use eframe::egui::{self, Color32, ColorImage, TextureHandle, TextureOptions};
 use egui_plot::{Bar, BarChart, BoxElem, BoxPlot, BoxSpread, GridMark, HLine, Legend, Line, Plot, PlotImage, PlotPoint, PlotPoints, Points, Text, VLine};
 
-use crate::report::model::{PlotSpec, SeriesStyle, fmt_num};
+use super::lod::{Detail, Pyramid, index_range};
+use crate::report::model::{PlotSpec, Series, SeriesStyle, fmt_num};
 use crate::report::plots::{DIVERGING, VIRIDIS, lerp_color};
 
-/// Texturen für Heatmaps, je Diagramm-ID.
+/// Anzeigedaten je Diagramm-ID: Texturen für Heatmaps und aufbereitete Linien.
 #[derive(Default)]
 pub struct Textures {
     map: HashMap<String, TextureHandle>,
+    heat_ranges: HashMap<String, (f64, f64)>,
+    lines: HashMap<String, LineCache>,
 }
 
 impl Textures {
     pub fn clear(&mut self) {
         self.map.clear();
+        self.heat_ranges.clear();
+        self.lines.clear();
+    }
+}
+
+/// Reihen bis zu dieser Länge werden immer vollständig gezeichnet.
+const FULL_LINE: usize = 6000;
+
+/// Linie in Diagrammkoordinaten (bei logarithmischer Achse bereits umgerechnet).
+struct LineCache {
+    x: Vec<f64>,
+    y: Vec<f64>,
+    pyramid: Option<Pyramid>,
+    shown: Option<(Option<Detail>, Vec<PlotPoint>)>,
+}
+
+impl LineCache {
+    fn new(series: &Series, log_x: bool, log_y: bool) -> Self {
+        // Fehlende Messwerte unterbrechen die Linie; nur auf der Log-Achse nicht
+        // darstellbare Werte (≤ 0) entfallen.
+        let (x, y): (Vec<f64>, Vec<f64>) = series
+            .x
+            .iter()
+            .zip(&series.y)
+            .map(|(x, y)| (tf(*x, log_x), tf(*y, log_y), y.is_finite()))
+            .filter(|(x, y, recorded)| x.is_finite() && (y.is_finite() || !recorded))
+            .map(|(x, y, recorded)| (x, if recorded { y } else { f64::NAN }))
+            .unzip();
+        let pyramid = (x.len() > FULL_LINE && x.is_sorted()).then(|| Pyramid::new(&y));
+        Self { x, y, pyramid, shown: None }
+    }
+
+    fn detail(&self, (low, high): (f64, f64), pixels: usize) -> Option<Detail> {
+        let range = index_range(self.x.len(), |i| self.x[i], low, high);
+        let range = range.start.saturating_sub(1)..(range.end + 1).min(self.x.len());
+        self.pyramid.as_ref().map(|pyramid| pyramid.detail(range, pixels))
+    }
+
+    /// Bereitet die Punkte für den sichtbaren Ausschnitt vor.
+    fn prepare(&mut self, visible: (f64, f64), pixels: usize) {
+        let detail = self.detail(visible, pixels);
+        if self.shown.as_ref().is_some_and(|(shown, _)| *shown == detail) {
+            return;
+        }
+        let points = match (&self.pyramid, detail) {
+            (Some(pyramid), Some(detail)) => {
+                let mut previous = 0;
+                pyramid
+                    .outline(&self.y, detail)
+                    .into_iter()
+                    .map(|index| {
+                        previous = index.unwrap_or(previous);
+                        PlotPoint::new(self.x[previous], index.map_or(f64::NAN, |i| self.y[i]))
+                    })
+                    .collect()
+            }
+            _ => self.x.iter().zip(&self.y).map(|(x, y)| PlotPoint::new(*x, *y)).collect(),
+        };
+        self.shown = Some((detail, points));
+    }
+
+    fn points(&self) -> &[PlotPoint] {
+        self.shown.as_ref().map_or(&[], |(_, points)| points)
     }
 }
 
@@ -118,9 +184,30 @@ fn show_inner(ui: &mut egui::Ui, spec: &PlotSpec, id: &str, textures: &mut Textu
             if series.len() > 1 || !vlines.is_empty() {
                 plot = plot.legend(Legend::default());
             }
-            plot.show(ui, |pu| {
+            let pixels = (ui.available_width() * ui.ctx().pixels_per_point()).max(1.0) as usize;
+            // Sichtbarer Bereich des vorigen Bilds; nach einem Zoom folgt ein weiteres Bild.
+            let range_id = egui::Id::unique((id, "visible-range"));
+            let visible = ui
+                .ctx()
+                .data(|data| data.get_temp::<(f64, f64)>(range_id))
+                .unwrap_or((f64::NEG_INFINITY, f64::INFINITY));
+            for (k, s) in series.iter().enumerate().filter(|(_, s)| s.style == SeriesStyle::Line) {
+                textures
+                    .lines
+                    .entry(format!("{id}-{k}"))
+                    .or_insert_with(|| LineCache::new(s, lx, ly))
+                    .prepare(visible, pixels);
+            }
+            let lines = &textures.lines;
+            let response = plot.show(ui, |pu| {
                 for (k, s) in series.iter().enumerate() {
                     let col = PALETTE[k % PALETTE.len()];
+                    if s.style == SeriesStyle::Line {
+                        let points = lines.get(&format!("{id}-{k}")).map_or(&[][..], LineCache::points);
+                        // egui's band shapes overshoot the extremes of dense curves by many pixels.
+                        pu.line(Line::new(s.name.clone(), PlotPoints::Borrowed(points)).allow_band(false).color(col).width(1.5));
+                        continue;
+                    }
                     let pts: Vec<[f64; 2]> =
                         s.x.iter()
                             .zip(&s.y)
@@ -128,7 +215,7 @@ fn show_inner(ui: &mut egui::Ui, spec: &PlotSpec, id: &str, textures: &mut Textu
                             .filter(|p| p[0].is_finite() && p[1].is_finite())
                             .collect();
                     match s.style {
-                        SeriesStyle::Line => pu.line(Line::new(s.name.clone(), PlotPoints::from(pts)).color(col).width(1.5)),
+                        SeriesStyle::Line => {}
                         SeriesStyle::Points => {
                             if pts.len() == 1 {
                                 pu.text(
@@ -164,6 +251,19 @@ fn show_inner(ui: &mut egui::Ui, spec: &PlotSpec, id: &str, textures: &mut Textu
                     }
                 }
             });
+            let bounds = response.transform.bounds();
+            let now = (bounds.min()[0], bounds.max()[0]);
+            if now != visible {
+                ui.ctx().data_mut(|data| data.insert_temp(range_id, now));
+                let changed = |k: usize| {
+                    lines
+                        .get(&format!("{id}-{k}"))
+                        .and_then(|line| line.shown.as_ref().map(|(shown, _)| *shown != line.detail(now, pixels)))
+                };
+                if (0..series.len()).any(|k| changed(k) == Some(true)) {
+                    ui.ctx().request_repaint();
+                }
+            }
         }
         PlotSpec::Heatmap {
             x_label,
@@ -182,11 +282,12 @@ fn show_inner(ui: &mut egui::Ui, spec: &PlotSpec, id: &str, textures: &mut Textu
                 ui.label(tr!("Keine darstellbaren Daten", "No plottable data"));
                 return;
             }
-            let (zmin, zmax) = z
-                .iter()
-                .flatten()
-                .filter(|v| v.is_finite())
-                .fold((f64::INFINITY, f64::NEG_INFINITY), |a, v| (a.0.min(*v), a.1.max(*v)));
+            let (zmin, zmax) = *textures.heat_ranges.entry(id.to_string()).or_insert_with(|| {
+                z.iter()
+                    .flatten()
+                    .filter(|v| v.is_finite())
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |a, v| (a.0.min(*v), a.1.max(*v)))
+            });
             let span = if zmax > zmin { zmax - zmin } else { 1.0 };
             let key = format!("{id}-heat-{max_side}");
             let tex = textures
@@ -338,7 +439,25 @@ fn colorbar(ui: &mut egui::Ui, stops: &[(u8, u8, u8)]) {
 
 #[cfg(test)]
 mod tests {
-    use super::max_pool_heatmap;
+    use super::*;
+
+    #[test]
+    fn long_result_lines_keep_gaps_extremes_and_zoomed_detail() {
+        let mut y: Vec<f64> = (0..100_000).map(|i| (i as f64 * 0.01).sin()).collect();
+        y[5000] = f64::NAN;
+        y[70_000] = 25.0;
+        let series = Series::line("U", (0..100_000).map(f64::from).collect(), y);
+        let mut line = LineCache::new(&series, false, false);
+        line.prepare((f64::NEG_INFINITY, f64::INFINITY), 1000);
+        assert!(line.points().len() < 12_000);
+        assert!(line.points().iter().any(|p| p.y == 25.0) && line.points().iter().any(|p| p.y.is_nan()));
+        line.prepare((40_000.0, 40_500.0), 1000);
+        assert!((40_000..=40_500).all(|i| line.points().iter().any(|p| p.x == f64::from(i))));
+
+        let log = LineCache::new(&Series::line("PSD", vec![0.0, 1.0, 10.0, 100.0], vec![1.0, 0.0, 10.0, f64::NAN]), true, true);
+        assert_eq!((log.x.as_slice(), log.y[0]), ([1.0, 2.0].as_slice(), 1.0));
+        assert!(log.y[1].is_nan());
+    }
 
     #[test]
     fn heatmap_max_pool_respects_texture_limit_and_preserves_peak() {

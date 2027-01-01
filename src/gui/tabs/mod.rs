@@ -13,11 +13,13 @@ mod vibration;
 
 use eframe::egui::{self, RichText};
 pub(super) use electrical::{run_curve, run_pulse};
+#[cfg(test)]
+pub(super) use {electrical::run_power, mechanics::run_calculator};
 
 use super::app::App;
+use super::number;
 use super::results;
-use super::state::{LogLevel, Tab};
-use crate::analysis::Signal;
+use super::state::Tab;
 
 pub fn show(ui: &mut egui::Ui, app: &mut App) {
     match app.state.tab {
@@ -75,17 +77,6 @@ pub fn no_data(ui: &mut egui::Ui, app: &mut App) {
     });
 }
 
-/// Hauptkanal als Signal, Fehler ins Protokoll.
-pub fn primary(app: &mut App) -> Option<Signal> {
-    match app.state.primary_signal() {
-        Ok(s) => Some(s),
-        Err(e) => {
-            app.state.log(LogLevel::Error, format!("{e:#}"));
-            None
-        }
-    }
-}
-
 pub fn confirm(title: &str, description: &str) -> bool {
     rfd::MessageDialog::new()
         .set_title(title)
@@ -96,55 +87,21 @@ pub fn confirm(title: &str, description: &str) -> bool {
         == rfd::MessageDialogResult::Yes
 }
 
-pub fn secondary(app: &mut App) -> Option<Signal> {
-    match app.state.secondary_signal() {
-        Ok(s) => Some(s),
-        Err(e) => {
-            app.state.log(LogLevel::Error, format!("{e:#}"));
-            None
-        }
-    }
-}
-
-/// Haupt- und Zweitkanal auf gemeinsamem Zeitraster (Leistung U·I, Tacho + Schwingung).
-/// Unterschiedliche Abtastraten oder Startzeiten werden über `align_pair` ausgeglichen.
-pub fn aligned_pair(app: &mut App) -> Option<(Signal, Signal)> {
-    let res = (|| -> anyhow::Result<(Signal, Signal)> {
-        let st = &app.state;
-        let d = st.active_data().ok_or_else(|| anyhow::anyhow!(tr!("Keine Datei geladen", "No file loaded")))?;
-        anyhow::ensure!(
-            st.secondary != st.primary,
-            tr!(
+/// Haupt- und Zweitkanal für Auswertungen mit zwei Kanälen, Fehler in den Ergebnisbereich.
+pub fn channel_pair(app: &mut App) -> Option<(usize, usize)> {
+    let (first, second) = (app.state.primary, app.state.secondary);
+    let count = app.state.active_data()?.ds.channels.len();
+    if first == second || first >= count || second >= count {
+        log_err(
+            app,
+            anyhow::anyhow!(tr!(
                 "Bitte einen zweiten, anderen Kanal wählen (linke Leiste)",
                 "Select a different secondary channel in the left sidebar"
-            )
+            )),
         );
-        let a =
-            d.ds.channels
-                .get(st.primary)
-                .ok_or_else(|| anyhow::anyhow!(tr!("Hauptkanal fehlt", "Primary channel is missing")))?;
-        let b =
-            d.ds.channels
-                .get(st.secondary)
-                .ok_or_else(|| anyhow::anyhow!(tr!("Zweitkanal fehlt", "Secondary channel is missing")))?;
-        let (va, vb, fs, t0) = crate::data::align_pair_with_time(a, b)?;
-        let mk = |c: &crate::data::Channel, v: Vec<f64>| Signal {
-            name: c.name.clone(),
-            unit: c.unit.clone(),
-            values: v,
-            fs,
-            t0,
-            processing: None,
-        };
-        Ok((mk(a, va), mk(b, vb)))
-    })();
-    match res {
-        Ok(p) => Some(p),
-        Err(e) => {
-            app.state.log(LogLevel::Error, format!("{e:#}"));
-            None
-        }
+        return None;
     }
+    Some((first, second))
 }
 
 /// Auswahlliste für Aufzählungen mit `name()`.
@@ -159,9 +116,9 @@ pub fn combo<T: Copy + PartialEq>(ui: &mut egui::Ui, id: &str, label: &str, valu
     });
 }
 
-/// Fehler einer GUI-Aktion ins Protokoll.
+/// Fehler beim Start einer Auswertung in Ergebnisbereich und Protokoll.
 pub fn log_err(app: &mut App, e: anyhow::Error) {
-    app.state.log(LogLevel::Error, format!("{e:#}"));
+    app.state.fail_analysis(format!("{e:#}"));
 }
 
 /// Hervorgehobene Schaltfläche „Berechnen“.
@@ -178,7 +135,7 @@ pub fn run_tip(ui: &mut egui::Ui, text: &str, tip: &str) -> bool {
 
 pub fn num(ui: &mut egui::Ui, label: &str, v: &mut f64, range: std::ops::RangeInclusive<f64>, speed: f64, unit: &str) {
     ui.label(label);
-    ui.add(egui::DragValue::new(v).range(range).speed(speed).max_decimals(6));
+    ui.add(number::drag(v).range(range).speed(speed).max_decimals(6));
     if !unit.is_empty() {
         ui.label(unit);
     }
@@ -186,7 +143,7 @@ pub fn num(ui: &mut egui::Ui, label: &str, v: &mut f64, range: std::ops::RangeIn
 
 pub fn int(ui: &mut egui::Ui, label: &str, v: &mut usize, range: std::ops::RangeInclusive<usize>) {
     ui.label(label);
-    ui.add(egui::DragValue::new(v).range(range));
+    ui.add(number::drag(v).range(range));
 }
 
 pub fn opt_num(ui: &mut egui::Ui, label: &str, v: &mut Option<f64>, default: f64) {
@@ -195,7 +152,7 @@ pub fn opt_num(ui: &mut egui::Ui, label: &str, v: &mut Option<f64>, default: f64
         *v = if on { Some(default) } else { None };
     }
     if let Some(x) = v {
-        ui.add(egui::DragValue::new(x).speed(0.01).max_decimals(6));
+        ui.add(number::drag(x).speed(0.01).max_decimals(6));
     }
 }
 

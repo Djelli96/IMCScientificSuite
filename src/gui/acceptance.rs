@@ -289,10 +289,10 @@ fn edit_channel(ui: &mut egui::Ui, channel: &mut ChannelProfile) -> bool {
             });
         changed |= channel.polarity != before;
         ui.label(tr!("Grundwert", "Baseline"));
-        changed |= ui.add(egui::DragValue::new(&mut channel.baseline).max_decimals(12)).changed();
+        changed |= ui.add(super::number::drag(&mut channel.baseline).max_decimals(12)).changed();
         ui.label(tr!("Breitenanteil", "Width fraction"));
         changed |= ui
-            .add(egui::DragValue::new(&mut channel.width_fraction).speed(0.01).max_decimals(4))
+            .add(super::number::drag(&mut channel.width_fraction).speed(0.01).max_decimals(4))
             .on_hover_text(tr!("0,5 = Breite bei 50 % der Auslenkung", "0.5 = width at 50% of peak excursion"))
             .changed();
     });
@@ -304,9 +304,9 @@ fn edit_channel(ui: &mut egui::Ui, channel: &mut ChannelProfile) -> bool {
         }
         if let Some([start, end]) = &mut channel.time_window_s {
             ui.label(tr!("Von", "From"));
-            changed |= ui.add(egui::DragValue::new(start).speed(0.001).max_decimals(12)).changed();
+            changed |= ui.add(super::number::drag(start).speed(0.001).max_decimals(12)).changed();
             ui.label(tr!("Bis", "To"));
-            changed |= ui.add(egui::DragValue::new(end).speed(0.001).max_decimals(12)).changed();
+            changed |= ui.add(super::number::drag(end).speed(0.001).max_decimals(12)).changed();
         }
     });
     egui::Grid::new("criteria").num_columns(2).spacing([14.0, 3.0]).show(ui, |ui| {
@@ -329,7 +329,7 @@ fn edit_channel(ui: &mut egui::Ui, channel: &mut ChannelProfile) -> bool {
                 changed = true;
             }
             if let Some(number) = value {
-                changed |= ui.add(egui::DragValue::new(number).speed(speed).max_decimals(12)).changed();
+                changed |= ui.add(super::number::drag(number).speed(speed).max_decimals(12)).changed();
             } else {
                 ui.weak("—");
             }

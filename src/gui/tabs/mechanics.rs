@@ -4,11 +4,12 @@
 
 use eframe::egui::{self, RichText};
 
-use super::{int, log_err, num, opt_num, primary, run_tip, section};
+use super::{int, log_err, num, opt_num, run_tip, section};
 use crate::analysis::{Signal, calculator, events, fatigue, time_series_plot};
 use crate::data::{Channel, XAxis};
 use crate::gui::app::App;
-use crate::gui::worker::Output;
+use crate::gui::number;
+use crate::gui::source::{AnalysisInput, parameter};
 use crate::report::{AnalysisOutput, PlotSpec, fmt_num};
 
 pub fn params(ui: &mut egui::Ui, app: &mut App) {
@@ -32,23 +33,14 @@ pub fn params(ui: &mut egui::Ui, app: &mut App) {
             ),
         ) {
             let (b, sn) = (app.state.p.rainflow_bins, app.state.p.use_sn.then_some(app.state.p.sn));
-            if let Some(data) = app.state.active_data() {
-                let dataset = data.ds.clone();
-                let index = app.state.primary;
-                app.analyze(tr!("Rainflow-Zählung", "Rainflow counting"), move || {
-                    let channel = dataset.channels.get(index).ok_or_else(|| {
-                        anyhow::anyhow!(tr!("Hauptkanal fehlt", "Primary channel not available"))
-                    })?;
-                    Ok(vec![fatigue::rainflow_channel_analysis(channel, b, sn)?])
-                });
-            }
+            rainflow_action(app, b, sn);
         }
     });
     rainflow_matrix_controls(ui, app);
     ui.horizontal_wrapped(|ui| {
         section(ui, tr!("Ereignisse", "Events"));
         ui.label(tr!("Schwelle", "Threshold"));
-        ui.add(egui::DragValue::new(&mut app.state.p.threshold).speed(0.1).max_decimals(6));
+        ui.add(number::drag(&mut app.state.p.threshold).speed(0.1).max_decimals(6));
         ui.radio_value(&mut app.state.p.threshold_above, true, tr!("überschritten", "above"));
         ui.radio_value(&mut app.state.p.threshold_above, false, tr!("unterschritten", "below"));
         num(ui, tr!("mind.", "min."), &mut app.state.p.threshold_min_s, 0.0..=1e6, 0.01, "s");
@@ -61,9 +53,13 @@ pub fn params(ui: &mut egui::Ui, app: &mut App) {
             ),
         ) {
             let (l, a, m) = (app.state.p.threshold, app.state.p.threshold_above, app.state.p.threshold_min_s);
-            if let Some(s) = primary(app) {
-                app.analyze(tr!("Schwellwert", "Threshold"), move || Ok(vec![events::threshold_events(&s, l, a, m)]));
-            }
+            let settings = vec![
+                parameter(tr!("Schwelle", "Threshold"), l, ""),
+                parameter(tr!("Mindestdauer", "Minimum duration"), m, "s"),
+            ];
+            app.analyze_primary(tr!("Schwellwert", "Threshold"), settings, move |s| {
+                Ok(vec![events::threshold_events(&s, l, a, m)])
+            });
         }
         if run_tip(
             ui,
@@ -72,9 +68,8 @@ pub fn params(ui: &mut egui::Ui, app: &mut App) {
                 "Anzahl, Rate und Frequenz aus den Durchgängen durch den Mittelwert",
                 "Count, rate and frequency of crossings through the mean value"
             ),
-        ) && let Some(s) = primary(app)
-        {
-            app.analyze(tr!("Nulldurchgänge", "Mean crossings"), move || Ok(vec![events::zero_crossings(&s)]));
+        ) {
+            app.analyze_primary(tr!("Nulldurchgänge", "Mean crossings"), vec![], |s| Ok(vec![events::zero_crossings(&s)]));
         }
     });
     ui.horizontal_wrapped(|ui| {
@@ -109,9 +104,10 @@ pub fn params(ui: &mut egui::Ui, app: &mut App) {
             ),
         ) {
             let b = app.state.p.step_band_pct;
-            if let Some(s) = primary(app) {
-                app.analyze(tr!("Sprungantwort", "Step response"), move || Ok(vec![events::step_response(&s, b, None)?]));
-            }
+            let settings = vec![parameter(tr!("Toleranzband ±", "Tolerance band ±"), b, "%")];
+            app.analyze_primary(tr!("Sprungantwort", "Step response"), settings, move |s| {
+                Ok(vec![events::step_response(&s, b, None)?])
+            });
         }
     });
     ui.horizontal_wrapped(|ui| {
@@ -130,7 +126,7 @@ pub fn params(ui: &mut egui::Ui, app: &mut App) {
             tr!("Kanal berechnen", "Calculate channel"),
             tr!("Legt das Ergebnis der Formel als neuen Kanal an", "Create a new channel from the formula"),
         ) {
-            calc_action(app);
+            run_calculator(app);
         }
     });
     egui::CollapsingHeader::new(tr!("Formelhilfe", "Formula help"))
@@ -183,7 +179,7 @@ fn rainflow_matrix_controls(ui: &mut egui::Ui, app: &mut App) {
                 int(ui, tr!("Amplitudenklassen", "Amplitude bins"), &mut settings.amplitude_bins, 2..=128);
                 int(ui, tr!("Mittelwertklassen", "Mean bins"), &mut settings.mean_bins, 2..=128);
                 ui.label(tr!("Hysterese (Schwingbreite)", "Hysteresis (full range)"));
-                ui.add(egui::DragValue::new(&mut settings.hysteresis).speed(0.1).range(0.0..=f64::MAX));
+                ui.add(number::drag(&mut settings.hysteresis).speed(0.1).range(0.0..=f64::MAX));
                 let mut fixed = settings.bounds.is_some();
                 if ui.checkbox(&mut fixed, tr!("Feste Grenzen", "Fixed limits")).changed() {
                     settings.bounds = fixed.then(fatigue::MatrixBounds::default);
@@ -192,13 +188,13 @@ fn rainflow_matrix_controls(ui: &mut egui::Ui, app: &mut App) {
             if let Some(bounds) = &mut settings.bounds {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(tr!("Amplitude von", "Amplitude from"));
-                    ui.add(egui::DragValue::new(&mut bounds.amplitude[0]).speed(0.1).range(0.0..=f64::MAX));
+                    ui.add(number::drag(&mut bounds.amplitude[0]).speed(0.1).range(0.0..=f64::MAX));
                     ui.label(tr!("bis", "to"));
-                    ui.add(egui::DragValue::new(&mut bounds.amplitude[1]).speed(0.1).range(0.0..=f64::MAX));
+                    ui.add(number::drag(&mut bounds.amplitude[1]).speed(0.1).range(0.0..=f64::MAX));
                     ui.label(tr!("Mittelwert von", "Mean from"));
-                    ui.add(egui::DragValue::new(&mut bounds.mean[0]).speed(0.1));
+                    ui.add(number::drag(&mut bounds.mean[0]).speed(0.1));
                     ui.label(tr!("bis", "to"));
-                    ui.add(egui::DragValue::new(&mut bounds.mean[1]).speed(0.1));
+                    ui.add(number::drag(&mut bounds.mean[1]).speed(0.1));
                 });
             }
             let settings = *settings;
@@ -215,35 +211,80 @@ fn rainflow_matrix_controls(ui: &mut egui::Ui, app: &mut App) {
         });
 }
 
-fn rainflow_matrix_action(app: &mut App, settings: fatigue::MatrixSettings) {
-    let Some(active) = app.state.active_data() else { return };
+fn rainflow_action(app: &mut App, bins: usize, sn: Option<fatigue::SnCurve>) {
     let index = app.state.primary;
-    if active.ds.channels.get(index).is_none() {
-        return;
+    let mut settings = vec![parameter(tr!("Klassen", "Bins"), bins, "")];
+    if let Some(sn) = sn {
+        settings.push(parameter(
+            tr!("Wöhlerlinie", "S–N curve"),
+            format!("k = {}, {} @ N = {}", fmt_num(sn.slope), fmt_num(sn.s_ref), fmt_num(sn.n_ref)),
+            "",
+        ));
     }
-    let dataset = active.ds.clone();
-    app.analyze(tr!("Rainflow-Matrix", "Rainflow matrix"), move || {
-        Ok(vec![fatigue::rainflow_matrix_analysis(&dataset.channels[index], settings)?])
+    app.analyze(tr!("Rainflow-Zählung", "Rainflow counting"), &[index], settings, move |input| {
+        Ok(vec![rainflow(input, index, bins, sn)?])
     });
+}
+
+/// Eine manuelle Abtastrate legt alle Werte auf ein lückenloses Raster. Lastwechsel über
+/// Aufnahmelücken hinweg wären aber erfunden, daher nur für zusammenhängende Aufnahmen.
+fn rainflow(input: &AnalysisInput, index: usize, bins: usize, sn: Option<fatigue::SnCurve>) -> anyhow::Result<AnalysisOutput> {
+    let recorded = input.recorded(index)?;
+    anyhow::ensure!(
+        input.manual_rate(index).is_none() || recorded.metadata.segments.len() <= 1,
+        tr!(
+            "Rainflow mit manueller Abtastrate ist bei mehreren Aufnahmesegmenten nicht möglich. Bitte die Segmente als eigene Kanäle auswerten oder die manuelle Abtastrate abschalten.",
+            "Rainflow counting with a manual sample rate is not possible for recordings with several segments. Analyze the segments as separate channels or turn off the manual sample rate."
+        )
+    );
+    fatigue::rainflow_channel_analysis(input.channel(index)?.as_ref(), bins, sn)
+}
+
+fn rainflow_matrix_action(app: &mut App, settings: fatigue::MatrixSettings) {
+    let index = app.state.primary;
+    let Some(input) = app.state.analysis_input() else { return };
+    let mut parameters = vec![
+        parameter(tr!("Amplitudenklassen", "Amplitude bins"), settings.amplitude_bins, ""),
+        parameter(tr!("Mittelwertklassen", "Mean bins"), settings.mean_bins, ""),
+        parameter(tr!("Hysterese (Schwingbreite)", "Hysteresis (full range)"), settings.hysteresis, ""),
+    ];
+    if input.has_manual_rate() {
+        parameters.push(parameter(
+            tr!("Manuelle Abtastrate", "Manual sample rate"),
+            tr!("ohne Einfluss, es zählt nur die Messreihenfolge", "no effect, only the sample order matters"),
+            "",
+        ));
+    }
+    app.analyze_input(
+        tr!("Rainflow-Matrix", "Rainflow matrix"),
+        input.with_recorded_rate(),
+        &[index],
+        parameters,
+        move |input| Ok(vec![fatigue::rainflow_matrix_analysis(input.recorded(index)?, settings)?]),
+    );
 }
 
 fn tacho_action(app: &mut App) {
     let Some(data) = app.state.active_data() else { return };
-    let revision = data.revision.clone();
-    let Some(source) = data.ds.channels.get(app.state.primary) else { return };
-    let source_name = source.name.clone();
-    let mut metadata = source.metadata.for_derived_channel(false);
-    metadata.trigger_time = metadata.trigger_time.or_else(|| data.ds.trigger_time.clone());
+    let index = app.state.primary;
+    let Some(name) = data.ds.channels.get(index).map(|channel| channel.name.clone()) else {
+        return;
+    };
+    let file_trigger = data.ds.trigger_time.clone();
     let ppr = app.state.p.pulses_per_rev;
-    let Some(s) = primary(app) else { return };
-    metadata.derivation = Some(crate::data::Derivation::new(
-        vec![source_name],
-        crate::data::DerivationOperation::Tachometer {
-            pulses_per_revolution: ppr,
-            sample_rate_hz: s.fs,
-        },
-    ));
-    app.spawn_analysis(tr_fmt!("Drehzahl aus {}", "Rotational speed from {}", s.name), move || {
+    let settings = vec![parameter(tr!("Impulse/U", "Pulses/rev"), ppr, "")];
+    app.derive_channel(tr_fmt!("Drehzahl aus {name}", "Rotational speed from {name}"), settings, move |input| {
+        let source = input.recorded(index)?;
+        let s = input.signal(index)?;
+        let mut metadata = source.metadata.for_derived_channel(false);
+        metadata.trigger_time = metadata.trigger_time.or(file_trigger);
+        metadata.derivation = Some(crate::data::Derivation::new(
+            vec![source.name.clone()],
+            crate::data::DerivationOperation::Tachometer {
+                pulses_per_revolution: ppr,
+                sample_rate_hz: s.fs,
+            },
+        ));
         let (t, rpm, out) = events::tacho_speed(&s, ppr, None)?;
         let channel = Channel {
             name: tr_fmt!("Drehzahl ({})", "Rotational speed ({})", s.name),
@@ -261,17 +302,12 @@ fn tacho_action(app: &mut App) {
             source_x_unit: "s".into(),
             metadata,
         };
-        Ok(Output::NewChannel {
-            revision,
-            channel: Box::new(channel),
-            result: Some(out),
-        })
+        Ok((channel, Some(out)))
     });
 }
 
-fn calc_action(app: &mut App) {
-    let Some(data) = app.state.active_data() else { return };
-    let (ds, revision) = (data.ds.clone(), data.revision.clone());
+pub(in crate::gui) fn run_calculator(app: &mut App) {
+    let Some(ds) = app.state.dataset() else { return };
     let (f, name, unit) = (
         app.state.p.calc_formula.trim().to_string(),
         app.state.p.calc_name.trim().to_string(),
@@ -291,8 +327,9 @@ fn calc_action(app: &mut App) {
         );
         return;
     }
-    app.spawn_analysis(tr_fmt!("Kanalrechner {name}", "Channel calculator {name}"), move || {
-        let channel = calculator::compute(&ds, &f, &name, &unit)?;
+    let settings = vec![parameter(tr!("Formel", "Formula"), f.as_str(), "")];
+    app.derive_channel(tr_fmt!("Kanalrechner {name}", "Channel calculator {name}"), settings, move |input| {
+        let channel = calculator::compute(&*input.dataset(|_| true)?, &f, &name, &unit)?;
         let mut out = AnalysisOutput::new(tr!("Kanalrechner", "Channel calculator"), format!("{name} = {f}"), channel.label());
         let fin: Vec<f64> = channel.values.iter().copied().filter(|v| v.is_finite()).collect();
         let (lo, hi) = fin.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |a, v| (a.0.min(*v), a.1.max(*v)));
@@ -318,10 +355,6 @@ fn calc_action(app: &mut App) {
                 vec![time_series_plot(&s, 4000)],
             ));
         }
-        Ok(Output::NewChannel {
-            revision,
-            channel: Box::new(channel),
-            result: Some(out),
-        })
+        Ok((channel, Some(out)))
     });
 }
