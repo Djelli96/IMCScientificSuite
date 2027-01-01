@@ -22,6 +22,14 @@ Varianten eines Herstellerformats.
 - IMC2-Datentypen 9 (Transitional Recording) und 10 (ASCII-Timestamps) sind mangels
   verifiziertem Binärlayout in der Suite nicht implementiert. Die TSA-Beispiele
   im neueren IMCtermite-Fork sind keine allgemeine Unterstützung aller Varianten.
+- IMC2: CS-Blöcke der Version 2 werden auch ZLIB-komprimiert gelesen; unbekannte
+  Versionen und Kompressionsarten werden abgewiesen. NT Version 2 wird mit der
+  gespeicherten Zeitzone nach UTC umgerechnet. NT Version 1 enthält keine Zeitzone:
+  Die Uhrzeit bleibt wie aufgezeichnet, ein Importhinweis macht darauf aufmerksam.
+- Numerische IMC2-Ereigniskanäle (`Cv`/`CV`) haben je Ereignis eine eigene Zeitbasis
+  und werden mit Importwarnung übersprungen, nicht zu einem Signal verbunden.
+- Aneinandergehängte IMC2-Dateien werden je Aufnahme (`CF`) aufgelöst. Doppelte
+  CS-Indizes innerhalb einer Aufnahme sind nicht eindeutig und werden abgewiesen.
 - Kompression, Ereignis-/TSA-Kanäle, Bitkanäle und Hüllkurvenblöcke werden bei
   strukturiertem IMC3 nicht dekodiert. Z-Achsenangaben sind Metadaten.
 - BUS-Extraktionsregeln und proprietäre Ereignisreferenzen werden als Zusatzdaten
@@ -39,6 +47,21 @@ Varianten eines Herstellerformats.
 - RAW-Export stellt physikalische Werte als float64 dar; konsistente exakte
   64-Bit-Rohwerte behalten die Kalibrierung. Nicht darstellbare Kombinationen werden
   abgewiesen. JSON/HDF5/Parquet eignen sich zum vollständigen Suite-Austausch.
+
+## Tabellenimport (CSV und Excel)
+
+- Wiederholte X-Spalten des eigenen Exports (`Kanal: X [s]` in CSV, `Zeit [s]` in
+  Excel) gelten jeweils für die folgenden Messspalten. Kanäle mit verschiedenen
+  Abtastraten behalten so ihre Zeitachse. Eine manuell gewählte Zeitspalte oder
+  Abtastrate gilt dagegen für die ganze Tabelle.
+- Fortsetzungsblätter `Name (2)`, `Name (3)` mit gleicher Kopfzeile werden angehängt.
+  Weitere Blätter mit Daten werden nicht gelesen und als Importwarnung genannt.
+- Tausendertrennzeichen werden nur eindeutig erkannt (`1.234,5`, `1,234.5`,
+  `1.234.567`), nicht bei `1.234`. Nicht lesbare Zellen im Messbereich gelten als
+  fehlend; eine Importwarnung nennt Spalte und Anzahl.
+- Gerundete Zeitstempel ergeben ein gleichmäßiges Raster, wenn jede Abweichung
+  durch die letzte gedruckte Stelle erklärbar ist und der Zeitschritt mindestens
+  zehn Einheiten dieser Stelle beträgt. Lücken und größerer Jitter bleiben erhalten.
 
 ## Stromstoß und Peak
 
@@ -91,6 +114,10 @@ imc-info messung.raw --keys --values 5 --json --strict
 Vorhandene Ausgaben werden nur mit `--overwrite` ersetzt. Quelldateien dürfen nie
 als Ziel verwendet werden. Unter Linux installiert das Paket zusätzlich den
 Aufrufnamen `imc-convert`.
+
+Ausgaben heißen nach der Eingabedatei. Importwarnungen erscheinen immer auf stderr.
+Tabellen ohne Zeitspalte werden mit angenommenen 1000 Hz gelesen und gemeldet;
+`--rate HZ` legt die Abtastrate fest.
 
 Ohne `--combine` wird jeweils nur eine Eingabedatei verarbeitet. `--list` gibt
 keine Samples aus, liest die Dateien aber weiterhin mit dem normalen Importer.
